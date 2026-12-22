@@ -1,0 +1,6 @@
+{
+  "name": "NagarSetu — Urban Intelligence & Command Centre",
+  "description": "Unified urban mobility command centre combining public transport demand forecasting, multi-incident emergency resource allocation, and adaptive traffic signal optimization over a shared city digital twin.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
