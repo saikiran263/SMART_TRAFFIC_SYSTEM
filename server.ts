@@ -13,15 +13,37 @@ const __dirname = path.dirname(__filename);
 const PORT = Number(process.env.PORT || 3000);
 const isProd = process.env.NODE_ENV === 'production';
 
-// Simple in-memory route cache and rate limit guard for Mode B Live Traffic-Assisted API calls
+// Bounded in-memory route cache, in-flight coalescing, and sliding-window rate guard
 interface CachedRoute {
   expiresAt: number;
-  payload: unknown;
+  createdAt: number;
+  payload: Record<string, unknown>;
 }
 const routeCache = new Map<string, CachedRoute>();
-const ROUTE_CACHE_TTL_MS = 60_000;
-let lastRouteRequestAt = 0;
-const ROUTE_MIN_INTERVAL_MS = 1_500;
+const inFlightRoutes = new Map<string, Promise<Record<string, unknown>>>();
+const ROUTE_CACHE_MAX = 250;
+const ROUTE_TRAFFIC_TTL_MS = 60_000;
+const ROUTE_STATIC_TTL_MS = 10 * 60_000;
+const routeRequestTimestamps: number[] = [];
+const ROUTE_WINDOW_MS = 60_000;
+const ROUTE_MAX_PER_WINDOW = 120;
+
+function pruneRouteCache(now: number) {
+  for (const [k, v] of routeCache.entries()) {
+    if (v.expiresAt <= now) routeCache.delete(k);
+  }
+  while (routeCache.size > ROUTE_CACHE_MAX) {
+    const oldestKey = routeCache.keys().next().value;
+    if (!oldestKey) break;
+    routeCache.delete(oldestKey);
+  }
+}
+
+function parseGoogleDurationSeconds(dur?: string): number {
+  if (!dur) return 0;
+  const num = Number(String(dur).replace(/s$/i, ''));
+  return Number.isFinite(num) && num >= 0 ? Math.round(num) : 0;
+}
 
 function getGeminiClient(): GoogleGenAI | null {
   const apiKey = process.env.GEMINI_API_KEY;
@@ -120,9 +142,9 @@ async function createServer() {
     }
   });
 
-  // Server-side proxy for Google Routes API v2 (avoids browser CORS and keeps key server-side)
+  // Server-side proxy for Google Routes API v2 (preserves encoded polyline, legs, steps & waypoints)
   app.post('/api/routes', async (req: Request, res: Response) => {
-    const routesKey = process.env.GOOGLE_MAPS_API_KEY;
+    const routesKey = process.env.GOOGLE_MAPS_API_KEY || process.env.VITE_GOOGLE_MAPS_API_KEY;
     if (!routesKey || routesKey.trim().length === 0) {
       res.status(503).json({
         available: false,
@@ -132,7 +154,14 @@ async function createServer() {
       return;
     }
 
-    const { origin, destination } = req.body ?? {};
+    const {
+      origin,
+      destination,
+      intermediates,
+      computeAlternativeRoutes = true,
+      routingPreference = 'TRAFFIC_AWARE',
+    } = req.body ?? {};
+
     const validCoord = (p: unknown): p is { lat: number; lng: number } =>
       Boolean(
         p &&
@@ -150,49 +179,125 @@ async function createServer() {
       return;
     }
 
-    const cacheKey = `${origin.lat.toFixed(4)},${origin.lng.toFixed(4)}->${destination.lat.toFixed(4)},${destination.lng.toFixed(4)}`;
+    const cleanIntermediates: Array<{ lat: number; lng: number }> = [];
+    if (Array.isArray(intermediates)) {
+      if (intermediates.length > 15) {
+        res.status(400).json({ error: 'Maximum of 15 intermediate waypoints allowed.' });
+        return;
+      }
+      for (const wp of intermediates) {
+        if (!validCoord(wp)) {
+          res.status(400).json({ error: 'All intermediate waypoints must have valid lat/lng coordinates.' });
+          return;
+        }
+        cleanIntermediates.push({ lat: wp.lat, lng: wp.lng });
+      }
+    }
+
+    const safePref =
+      routingPreference === 'TRAFFIC_AWARE_OPTIMAL' || routingPreference === 'TRAFFIC_UNAWARE'
+        ? routingPreference
+        : 'TRAFFIC_AWARE';
+    const wantAlternatives = Boolean(computeAlternativeRoutes) && cleanIntermediates.length === 0;
+
+    const coordKey = (p: { lat: number; lng: number }) => `${p.lat.toFixed(5)},${p.lng.toFixed(5)}`;
+    const cacheKey = [
+      safePref,
+      wantAlternatives ? 'alt' : 'single',
+      coordKey(origin),
+      ...cleanIntermediates.map(coordKey),
+      coordKey(destination),
+    ].join('|');
+
     const now = Date.now();
+    pruneRouteCache(now);
+
     const cached = routeCache.get(cacheKey);
     if (cached && cached.expiresAt > now) {
-      res.json({ cached: true, fetchedAt: new Date(cached.expiresAt - ROUTE_CACHE_TTL_MS).toISOString(), ...(cached.payload as object) });
+      res.json({
+        cached: true,
+        fetchedAt: new Date(cached.createdAt).toISOString(),
+        ...cached.payload,
+      });
       return;
     }
 
-    if (now - lastRouteRequestAt < ROUTE_MIN_INTERVAL_MS) {
+    // Coalesce concurrent identical requests
+    const pending = inFlightRoutes.get(cacheKey);
+    if (pending) {
+      try {
+        const result = await pending;
+        res.json({ coalesced: true, ...result });
+      } catch (err) {
+        res.status(502).json({
+          available: true,
+          source: 'STALE',
+          error: err instanceof Error ? err.message : 'Unable to reach Routes API.',
+        });
+      }
+      return;
+    }
+
+    // Sliding-window rate limit guard
+    while (routeRequestTimestamps.length > 0 && now - routeRequestTimestamps[0] > ROUTE_WINDOW_MS) {
+      routeRequestTimestamps.shift();
+    }
+    if (routeRequestTimestamps.length >= ROUTE_MAX_PER_WINDOW) {
       res.status(429).json({
         error: 'Rate limit active for live route refresh. Wait briefly or use cached/simulated estimates.',
         source: 'STALE',
       });
       return;
     }
-    lastRouteRequestAt = now;
+    routeRequestTimestamps.push(now);
 
-    try {
+    const fieldMask = [
+      'routes.duration',
+      'routes.staticDuration',
+      'routes.distanceMeters',
+      'routes.description',
+      'routes.warnings',
+      'routes.polyline.encodedPolyline',
+      'routes.legs.distanceMeters',
+      'routes.legs.duration',
+      'routes.legs.staticDuration',
+      'routes.legs.steps.navigationInstruction',
+      'routes.legs.steps.distanceMeters',
+      'routes.legs.steps.staticDuration',
+    ].join(',');
+
+    const requestBody: Record<string, unknown> = {
+      origin: { location: { latLng: { latitude: origin.lat, longitude: origin.lng } } },
+      destination: { location: { latLng: { latitude: destination.lat, longitude: destination.lng } } },
+      travelMode: 'DRIVE',
+      routingPreference: safePref,
+      polylineQuality: 'HIGH_QUALITY',
+      polylineEncoding: 'ENCODED_POLYLINE',
+      computeAlternativeRoutes: wantAlternatives,
+    };
+
+    if (cleanIntermediates.length > 0) {
+      requestBody.intermediates = cleanIntermediates.map((wp) => ({
+        location: { latLng: { latitude: wp.lat, longitude: wp.lng } },
+      }));
+    }
+
+    const fetchPromise = (async (): Promise<Record<string, unknown>> => {
       const response = await fetch('https://routes.googleapis.com/directions/v2:computeRoutes', {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
           'X-Goog-Api-Key': routesKey,
-          'X-Goog-FieldMask': 'routes.duration,routes.staticDuration,routes.distanceMeters,routes.description,routes.warnings,routes.polyline.encodedPolyline',
+          'X-Goog-FieldMask': fieldMask,
         },
-        body: JSON.stringify({
-          origin: { location: { latLng: { latitude: origin.lat, longitude: origin.lng } } },
-          destination: { location: { latLng: { latitude: destination.lat, longitude: destination.lng } } },
-          travelMode: 'DRIVE',
-          routingPreference: 'TRAFFIC_AWARE',
-          computeAlternativeRoutes: true,
-        }),
+        body: JSON.stringify(requestBody),
       });
 
       if (!response.ok) {
         const errBody = await response.text();
-        res.status(response.status === 429 ? 429 : 502).json({
-          available: true,
-          source: 'STALE',
-          error: `Routes API request failed (${response.status}).`,
-          detail: errBody.slice(0, 200),
-        });
-        return;
+        const err = new Error(`Routes API request failed (${response.status}): ${errBody.slice(0, 180)}`) as Error & { status?: number };
+        err.status = response.status;
+        throw err;
       }
 
       const data = (await response.json()) as {
@@ -202,32 +307,77 @@ async function createServer() {
           staticDuration?: string;
           description?: string;
           warnings?: string[];
+          polyline?: { encodedPolyline?: string };
+          legs?: Array<{
+            distanceMeters?: number;
+            duration?: string;
+            staticDuration?: string;
+            steps?: Array<{
+              distanceMeters?: number;
+              staticDuration?: string;
+              navigationInstruction?: { instructions?: string };
+            }>;
+          }>;
         }>;
       };
 
-      const routes = (data.routes ?? []).map((r, index) => ({
-        index,
-        description: r.description ?? `Route option ${index + 1}`,
-        distanceMeters: r.distanceMeters ?? 0,
-        durationSeconds: Number(String(r.duration ?? '0s').replace('s', '')) || 0,
-        staticDurationSeconds: Number(String(r.staticDuration ?? '0s').replace('s', '')) || 0,
-        warnings: r.warnings ?? [],
-      }));
+      const routes = (data.routes ?? []).map((r, index) => {
+        const durationSeconds = parseGoogleDurationSeconds(r.duration);
+        const staticDurationSeconds = parseGoogleDurationSeconds(r.staticDuration) || durationSeconds;
+        const trafficDelaySeconds = Math.max(0, durationSeconds - staticDurationSeconds);
+        const legs = (r.legs ?? []).map((leg) => ({
+          distanceMeters: leg.distanceMeters ?? 0,
+          durationSeconds: parseGoogleDurationSeconds(leg.duration),
+          staticDurationSeconds: parseGoogleDurationSeconds(leg.staticDuration),
+          steps: (leg.steps ?? [])
+            .map((st) => ({
+              instruction: String(st.navigationInstruction?.instructions ?? '').slice(0, 200),
+              distanceMeters: st.distanceMeters ?? 0,
+              durationSeconds: parseGoogleDurationSeconds(st.staticDuration),
+              staticDurationSeconds: parseGoogleDurationSeconds(st.staticDuration),
+            }))
+            .filter((st) => st.instruction.length > 0 || st.distanceMeters > 0),
+        }));
+
+        return {
+          index,
+          description: r.description ?? `Route option ${index + 1}`,
+          distanceMeters: r.distanceMeters ?? 0,
+          durationSeconds,
+          staticDurationSeconds,
+          trafficDelaySeconds,
+          encodedPolyline: r.polyline?.encodedPolyline ?? '',
+          warnings: r.warnings ?? [],
+          legs,
+        };
+      });
 
       const payload = {
         available: true,
-        source: 'LIVE',
+        source: safePref === 'TRAFFIC_UNAWARE' ? 'ROAD_ROUTE' : 'LIVE',
         routes,
-        fetchedAt: new Date(now).toISOString(),
+        fetchedAt: new Date(Date.now()).toISOString(),
       };
-      routeCache.set(cacheKey, { expiresAt: now + ROUTE_CACHE_TTL_MS, payload });
+
+      const ttl = safePref === 'TRAFFIC_UNAWARE' ? ROUTE_STATIC_TTL_MS : ROUTE_TRAFFIC_TTL_MS;
+      routeCache.set(cacheKey, { expiresAt: Date.now() + ttl, createdAt: Date.now(), payload });
+      return payload;
+    })();
+
+    inFlightRoutes.set(cacheKey, fetchPromise);
+
+    try {
+      const payload = await fetchPromise;
       res.json(payload);
     } catch (error) {
-      res.status(502).json({
+      const status = (error as { status?: number })?.status;
+      res.status(status === 429 ? 429 : 502).json({
         available: true,
         source: 'STALE',
         error: error instanceof Error ? error.message : 'Unable to reach Routes API.',
       });
+    } finally {
+      inFlightRoutes.delete(cacheKey);
     }
   });
 

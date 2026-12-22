@@ -10,8 +10,10 @@ import type {
   LiveRoutePolylineCacheEntry,
   MapLayerVisibility,
   NavSection,
+  RoutePlan,
   SelectedAsset,
   SimulationConfig,
+  VehicleAnimationState,
   ZoneId,
 } from '../types/city';
 import {
@@ -36,6 +38,7 @@ import { createIncidentRecord, recalculateAllIncidentUrgencies } from '../engine
 import { evaluateZoneRisks } from '../engines/riskEngine';
 import { recalculateDisruptedBusRoutes, updateTransitForecasts } from '../engines/transitEngine';
 import { fetchServerConfig } from '../services/api';
+import { loadPersistedEdgeCache, persistEdgeCache } from '../services/routingService';
 import { geoToSchematic } from '../utils/geoInterpolation';
 
 const STORAGE_CONFIG_KEY = 'nagarsetu_v2_config';
@@ -96,11 +99,22 @@ interface CityContextValue {
   dismissToast: () => void;
   notify: (type: 'info' | 'error' | 'success', message: string) => void;
 
-  // V2 Map & UI state
+  // V2/V3 Map & UI state
   mapType: 'roadmap' | 'satellite' | 'terrain';
   setMapType: (t: 'roadmap' | 'satellite' | 'terrain') => void;
   followVehicle: FollowVehicleTarget | null;
   setFollowVehicle: (v: FollowVehicleTarget | null) => void;
+  followPausedByUser: boolean;
+  setFollowPausedByUser: (paused: boolean) => void;
+  recenterFollowVehicle: () => void;
+  fitRouteRequest: { vehicleId: string; seq: number } | null;
+  requestFitRoute: (vehicleId: string) => void;
+  routePlans: Record<string, RoutePlan>;
+  setVehicleRoutePlan: (vehicleId: string, plan: RoutePlan) => void;
+  vehicleSnapshots: Record<string, VehicleAnimationState>;
+  updateVehicleSnapshots: (snapshots: Record<string, VehicleAnimationState>) => void;
+  preferredAlternativeByVehicle: Record<string, number>;
+  selectVehicleAlternativeRoute: (vehicleId: string, altIndex: number) => void;
   reportIncidentMode: boolean;
   setReportIncidentMode: (on: boolean) => void;
   alertCentreOpen: boolean;
@@ -283,20 +297,82 @@ export function CityProvider({ children }: { children: React.ReactNode }) {
     message: string;
   } | null>(null);
 
-  // V2 interactive states
+  // V2/V3 interactive states
   const [mapType, setMapType] = useState<'roadmap' | 'satellite' | 'terrain'>('roadmap');
-  const [followVehicle, setFollowVehicle] = useState<FollowVehicleTarget | null>(null);
+  const [followVehicle, setFollowVehicleState] = useState<FollowVehicleTarget | null>(null);
+  const [followPausedByUser, setFollowPausedByUser] = useState(false);
+  const [fitRouteRequest, setFitRouteRequest] = useState<{ vehicleId: string; seq: number } | null>(null);
+  const [routePlans, setRoutePlans] = useState<Record<string, RoutePlan>>({});
+  const [vehicleSnapshots, setVehicleSnapshots] = useState<Record<string, VehicleAnimationState>>({});
+  const [preferredAlternativeByVehicle, setPreferredAlternativeByVehicle] = useState<Record<string, number>>({});
   const [reportIncidentMode, setReportIncidentMode] = useState(false);
   const [alertCentreOpen, setAlertCentreOpen] = useState(false);
   const [rightDrawerOpen, setRightDrawerOpen] = useState(true);
   const [timelineOpen, setTimelineOpen] = useState(false);
   const [acknowledgedAlertIds, setAcknowledgedAlertIds] = useState<Record<string, boolean>>({});
-  const [liveRoutesCache, setLiveRoutesCache] = useState<Record<string, LiveRoutePolylineCacheEntry>>({});
+  const [liveRoutesCache, setLiveRoutesCache] = useState<Record<string, LiveRoutePolylineCacheEntry>>(
+    () => loadPersistedEdgeCache(state.config.cityId)
+  );
   const [cameraTarget, setCameraTarget] = useState<{ geo: GeoPoint; zoom: number; seq: number } | null>(null);
 
   const timerRef = useRef<number | null>(null);
   const toastSeq = useRef(0);
   const cameraSeq = useRef(0);
+  const fitSeq = useRef(0);
+  const persistCacheTimerRef = useRef<number | null>(null);
+  const stateRef = useRef(state);
+  stateRef.current = state;
+
+  const setFollowVehicle = useCallback((v: FollowVehicleTarget | null) => {
+    setFollowVehicleState(v);
+    setFollowPausedByUser(false);
+  }, []);
+
+  const recenterFollowVehicle = useCallback(() => {
+    setFollowPausedByUser(false);
+    if (followVehicle) {
+      const snap = vehicleSnapshots[followVehicle.id];
+      const fallbackGeo =
+        followVehicle.kind === 'bus'
+          ? state.buses[followVehicle.id]?.geo
+          : state.resources[followVehicle.id]?.geo;
+      const geo = snap?.position ?? fallbackGeo;
+      if (geo) {
+        cameraSeq.current += 1;
+        setCameraTarget({ geo, zoom: 15, seq: cameraSeq.current });
+      }
+    }
+  }, [followVehicle, state.buses, state.resources, vehicleSnapshots]);
+
+  const requestFitRoute = useCallback((vehicleId: string) => {
+    fitSeq.current += 1;
+    setFitRouteRequest({ vehicleId, seq: fitSeq.current });
+    setFollowPausedByUser(true);
+  }, []);
+
+  const setVehicleRoutePlan = useCallback((vehicleId: string, plan: RoutePlan) => {
+    setRoutePlans((prev) => {
+      const existing = prev[vehicleId];
+      if (
+        existing &&
+        existing.routeId === plan.routeId &&
+        existing.routeStatus === plan.routeStatus &&
+        existing.decodedPath.length === plan.decodedPath.length &&
+        existing.dataSource === plan.dataSource
+      ) {
+        return prev;
+      }
+      return { ...prev, [vehicleId]: plan };
+    });
+  }, []);
+
+  const updateVehicleSnapshots = useCallback((snapshots: Record<string, VehicleAnimationState>) => {
+    setVehicleSnapshots(snapshots);
+  }, []);
+
+  const selectVehicleAlternativeRoute = useCallback((vehicleId: string, altIndex: number) => {
+    setPreferredAlternativeByVehicle((prev) => ({ ...prev, [vehicleId]: altIndex }));
+  }, []);
 
   const notify = useCallback((type: 'info' | 'error' | 'success', message: string) => {
     toastSeq.current += 1;
@@ -312,6 +388,7 @@ export function CityProvider({ children }: { children: React.ReactNode }) {
 
   const resetMapOverview = useCallback(() => {
     setFollowVehicle(null);
+    setFollowPausedByUser(false);
     setSelectedAssetState(null);
     cameraSeq.current += 1;
     setCameraTarget({
@@ -319,7 +396,7 @@ export function CityProvider({ children }: { children: React.ReactNode }) {
       zoom: state.config.cityId === 'visakhapatnam' ? 12 : 13,
       seq: cameraSeq.current,
     });
-  }, [state.config.centerGeo, state.config.cityId]);
+  }, [setFollowVehicle, state.config.centerGeo, state.config.cityId]);
 
   const refreshApiStatus = useCallback(async () => {
     const status = await fetchServerConfig();
@@ -438,9 +515,22 @@ export function CityProvider({ children }: { children: React.ReactNode }) {
     setLayers((prev) => ({ ...prev, [key]: value }));
   }, []);
 
-  const cacheLiveRoute = useCallback((entry: LiveRoutePolylineCacheEntry) => {
-    setLiveRoutesCache((prev) => ({ ...prev, [entry.key]: entry }));
-  }, []);
+  const cacheLiveRoute = useCallback(
+    (entry: LiveRoutePolylineCacheEntry) => {
+      setLiveRoutesCache((prev) => {
+        const next = { ...prev, [entry.key]: entry };
+        if (persistCacheTimerRef.current !== null) {
+          window.clearTimeout(persistCacheTimerRef.current);
+        }
+        persistCacheTimerRef.current = window.setTimeout(() => {
+          persistEdgeCache(state.config.cityId, next);
+          persistCacheTimerRef.current = null;
+        }, 1200);
+        return next;
+      });
+    },
+    [state.config.cityId]
+  );
 
   const applyResolvedNodeLocations = useCallback((updates: NodeGeoResolutionUpdate[]) => {
     if (updates.length === 0) return;
@@ -926,7 +1016,10 @@ export function CityProvider({ children }: { children: React.ReactNode }) {
       updateConfig({ cityId }, true);
       setSelectedAssetState(null);
       setFollowVehicle(null);
-      setLiveRoutesCache({});
+      setRoutePlans({});
+      setVehicleSnapshots({});
+      setPreferredAlternativeByVehicle({});
+      setLiveRoutesCache(loadPersistedEdgeCache(cityId));
       cameraSeq.current += 1;
       const center =
         cityId === 'visakhapatnam'
@@ -1183,14 +1276,12 @@ export function CityProvider({ children }: { children: React.ReactNode }) {
 
   const handleApproveDecision = useCallback(
     (decisionId: string): ActionResult => {
-      let result: ActionResult = { ok: false, error: 'Decision not found.' };
-      setState((prev) => {
-        const next = cloneCityState(prev);
-        result = approveDecision(next, decisionId);
-        next.metrics = computeCityMetrics(next);
-        return next;
-      });
+      const next = cloneCityState(stateRef.current);
+      const result = approveDecision(next, decisionId);
       if (result.ok) {
+        next.metrics = computeCityMetrics(next);
+        stateRef.current = next;
+        setState(next);
         notify('success', `Decision ${decisionId} approved and executing.`);
       } else if (result.error) {
         notify('error', result.error);
@@ -1212,14 +1303,12 @@ export function CityProvider({ children }: { children: React.ReactNode }) {
 
   const handleManualOverride = useCallback(
     (incidentId: string, resourceId: string, reason: string): ActionResult => {
-      let result: ActionResult = { ok: false, error: 'Override failed.' };
-      setState((prev) => {
-        const next = cloneCityState(prev);
-        result = manualOverrideDispatch(next, incidentId, resourceId, reason);
-        next.metrics = computeCityMetrics(next);
-        return next;
-      });
+      const next = cloneCityState(stateRef.current);
+      const result = manualOverrideDispatch(next, incidentId, resourceId, reason);
       if (result.ok) {
+        next.metrics = computeCityMetrics(next);
+        stateRef.current = next;
+        setState(next);
         notify('success', `Manual override applied: ${resourceId} dispatched to ${incidentId}.`);
       } else if (result.error) {
         notify('error', result.error);
@@ -1287,6 +1376,17 @@ export function CityProvider({ children }: { children: React.ReactNode }) {
         setMapType,
         followVehicle,
         setFollowVehicle,
+        followPausedByUser,
+        setFollowPausedByUser,
+        recenterFollowVehicle,
+        fitRouteRequest,
+        requestFitRoute,
+        routePlans,
+        setVehicleRoutePlan,
+        vehicleSnapshots,
+        updateVehicleSnapshots,
+        preferredAlternativeByVehicle,
+        selectVehicleAlternativeRoute,
         reportIncidentMode,
         setReportIncidentMode,
         alertCentreOpen,

@@ -117,6 +117,7 @@ export interface RoadSegment {
   congestionLevel: number; // 0..1
   lanesTotal: number;
   lanesAvailable: number;
+  oneWay?: boolean;
   blocked: boolean;
   blockReason?: string;
   dataSource: DataSourceTag;
@@ -688,6 +689,125 @@ export interface LiveRoutePolylineCacheEntry {
   path: GeoPoint[];
   distanceMeters: number;
   durationSeconds: number;
+  staticDurationSeconds?: number;
+  trafficDelaySeconds?: number;
+  encodedPolyline?: string;
+  legs?: RouteLeg[];
+  steps?: NavigationStep[];
+  alternatives?: RouteAlternativeSummary[];
   fetchedAt: string;
   source: DataSourceTag;
 }
+
+export interface NavigationStep {
+  instruction: string;
+  distanceMeters: number;
+  durationSeconds: number;
+  staticDurationSeconds?: number;
+}
+
+export interface RouteLeg {
+  distanceMeters: number;
+  durationSeconds: number;
+  staticDurationSeconds: number;
+  steps: NavigationStep[];
+}
+
+export interface RouteAlternativeSummary {
+  id: string;
+  description: string;
+  distanceMeters: number;
+  durationSeconds: number;
+  staticDurationSeconds: number;
+  trafficDelaySeconds: number;
+  encodedPolyline?: string;
+  decodedPath: GeoPoint[];
+  warnings?: string[];
+  nodeSequence?: string[];
+  blockedByClosures?: boolean;
+}
+
+export type RoutePlanDataSource =
+  | 'LIVE_TRAFFIC'
+  | 'ROAD_ROUTE'
+  | 'SIMULATION_GRAPH'
+  | 'ESTIMATED'
+  | 'STALE';
+
+export type RoutePlanStatus = 'active' | 'rerouting' | 'blocked_fallback' | 'no_route' | 'completed';
+
+/**
+ * Authoritative route plan shared identically between map polyline rendering
+ * and the VehicleAnimationEngine. Single source of truth for road-following geometry.
+ */
+export interface RoutePlan {
+  routeId: string;
+  vehicleId: string;
+  vehicleKind: 'bus' | 'ambulance' | 'emergency' | 'reposition';
+  origin: GeoPoint;
+  destination: GeoPoint;
+  orderedWaypoints: GeoPoint[];
+  waypointLabels: string[];
+  encodedPolyline?: string;
+  decodedPath: GeoPoint[];
+  cumulativeDistances: number[];
+  routeLegs: RouteLeg[];
+  navigationSteps: NavigationStep[];
+  totalDistanceMeters: number;
+  estimatedDurationSeconds: number;
+  staticDurationSeconds: number;
+  trafficDelaySeconds: number;
+  connectedJunctions: string[];
+  roadIds: string[];
+  routeVersion: number;
+  dataSource: RoutePlanDataSource;
+  fetchedAt: string;
+  routeStatus: RoutePlanStatus;
+  warning?: string;
+  alternativeRoutes: RouteAlternativeSummary[];
+  activeAlternativeIndex?: number;
+  isLoop?: boolean;
+}
+
+export type VehicleOperationalStatus =
+  | 'departing'
+  | 'moving'
+  | 'approaching_junction'
+  | 'waiting_signal'
+  | 'approaching_stop'
+  | 'boarding'
+  | 'delayed_congestion'
+  | 'rerouting'
+  | 'arriving'
+  | 'arrived'
+  | 'unavailable'
+  | 'no_route';
+
+export interface VehicleAnimationState {
+  vehicleId: string;
+  kind: 'bus' | 'resource';
+  routeId: string;
+  routeVersion: number;
+  position: GeoPoint;
+  headingDeg: number;
+  targetHeadingDeg: number;
+  speedKmh: number;
+  targetSpeedKmh: number;
+  distanceOnRouteMeters: number;
+  totalDistanceTraveledMeters: number;
+  remainingDistanceMeters: number;
+  progress: number; // 0..1 along current RoutePlan
+  currentSegmentIndex: number;
+  etaSeconds: number;
+  etaSource: 'LIVE_TRAFFIC' | 'ESTIMATED' | 'SIMULATED' | 'STALE';
+  operationalStatus: VehicleOperationalStatus;
+  statusDetail: string;
+  dwellRemainingSec: number;
+  waitingAtJunctionId?: string;
+  waitingSignalReason?: string;
+  nextStopLabel?: string;
+  nextJunctionLabel?: string;
+  rerouteFlashSec: number;
+  lastUpdatedMs: number;
+}
+

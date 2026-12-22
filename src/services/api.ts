@@ -53,36 +53,55 @@ export async function requestDecisionAiSummary(
   }
 }
 
-export async function fetchLiveRouteEstimate(
-  origin: GeoPoint,
-  destination: GeoPoint
-): Promise<{
-  ok: boolean;
-  source: 'LIVE' | 'SIMULATED' | 'STALE';
-  routes?: Array<{
-    description: string;
+export interface ServerComputedRoute {
+  index: number;
+  description: string;
+  distanceMeters: number;
+  durationSeconds: number;
+  staticDurationSeconds: number;
+  trafficDelaySeconds: number;
+  encodedPolyline: string;
+  warnings: string[];
+  legs: Array<{
     distanceMeters: number;
     durationSeconds: number;
     staticDurationSeconds: number;
+    steps: Array<{
+      instruction: string;
+      distanceMeters: number;
+      durationSeconds: number;
+      staticDurationSeconds?: number;
+    }>;
   }>;
+}
+
+export interface ServerRouteResponse {
+  ok: boolean;
+  source: 'LIVE' | 'ROAD_ROUTE' | 'SIMULATED' | 'STALE';
+  routes?: ServerComputedRoute[];
   fetchedAt?: string;
+  cached?: boolean;
   error?: string;
-}> {
+}
+
+export async function computeServerRoadRoute(params: {
+  origin: GeoPoint;
+  destination: GeoPoint;
+  intermediates?: GeoPoint[];
+  computeAlternativeRoutes?: boolean;
+  routingPreference?: 'TRAFFIC_AWARE' | 'TRAFFIC_AWARE_OPTIMAL' | 'TRAFFIC_UNAWARE';
+}): Promise<ServerRouteResponse> {
   try {
     const res = await fetch('/api/routes', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ origin, destination }),
+      body: JSON.stringify(params),
     });
     const data = (await res.json()) as {
-      source?: 'LIVE' | 'SIMULATED' | 'STALE';
-      routes?: Array<{
-        description: string;
-        distanceMeters: number;
-        durationSeconds: number;
-        staticDurationSeconds: number;
-      }>;
+      source?: 'LIVE' | 'ROAD_ROUTE' | 'SIMULATED' | 'STALE';
+      routes?: ServerComputedRoute[];
       fetchedAt?: string;
+      cached?: boolean;
       error?: string;
     };
     if (!res.ok) {
@@ -97,6 +116,7 @@ export async function fetchLiveRouteEstimate(
       source: data.source ?? 'LIVE',
       routes: data.routes ?? [],
       fetchedAt: data.fetchedAt,
+      cached: data.cached,
     };
   } catch (err) {
     return {
@@ -105,4 +125,31 @@ export async function fetchLiveRouteEstimate(
       error: err instanceof Error ? err.message : 'Network error calling route proxy.',
     };
   }
+}
+
+export async function fetchLiveRouteEstimate(
+  origin: GeoPoint,
+  destination: GeoPoint
+): Promise<{
+  ok: boolean;
+  source: 'LIVE' | 'SIMULATED' | 'STALE';
+  routes?: Array<{
+    description: string;
+    distanceMeters: number;
+    durationSeconds: number;
+    staticDurationSeconds: number;
+    encodedPolyline?: string;
+    trafficDelaySeconds?: number;
+  }>;
+  fetchedAt?: string;
+  error?: string;
+}> {
+  const result = await computeServerRoadRoute({ origin, destination });
+  return {
+    ok: result.ok,
+    source: result.source === 'ROAD_ROUTE' ? 'LIVE' : result.source,
+    routes: result.routes,
+    fetchedAt: result.fetchedAt,
+    error: result.error,
+  };
 }

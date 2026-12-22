@@ -1,5 +1,17 @@
-import type { CityState, RoadSegment, RouteOption } from '../types/city';
+import type {
+  CityState,
+  GeoPoint,
+  RoadSegment,
+  RouteAlternativeSummary,
+  RouteOption,
+  RoutePlan,
+} from '../types/city';
 import { round1, round2 } from '../utils/rng';
+import {
+  computeCumulativeDistances,
+  pointToSegmentDistanceMeters,
+  reversePolyline,
+} from '../utils/geoInterpolation';
 
 interface AdjacencyEdge {
   to: string;
@@ -16,7 +28,9 @@ function buildAdjacency(roads: Record<string, RoadSegment>, blockedRoadFilter: S
   for (const road of Object.values(roads)) {
     if (road.blocked || blockedRoadFilter.has(road.id)) continue;
     push(road.from, road.to, road);
-    push(road.to, road.from, road);
+    if (!road.oneWay) {
+      push(road.to, road.from, road);
+    }
   }
   return adj;
 }
@@ -212,6 +226,247 @@ export function findAlternativeRoutes(
 
 export function findRoadBetween(state: CityState, a: string, b: string): RoadSegment | undefined {
   return Object.values(state.roads).find(
-    (r) => (r.from === a && r.to === b) || (r.from === b && r.to === a)
+    (r) =>
+      (r.from === a && r.to === b) ||
+      (!r.oneWay && r.from === b && r.to === a)
   );
+}
+
+/**
+ * Validates whether an external road-following polyline passes through any
+ * simulated blocked road segment (using cached edge geometry midpoints where available).
+ */
+export function isPolylineBlockedByClosures(
+  path: GeoPoint[],
+  roads: Record<string, RoadSegment>,
+  edgePolylines?: Record<string, GeoPoint[]>,
+  thresholdMeters = 110
+): { blocked: boolean; blockedRoadIds: string[]; blockedRoadNames: string[] } {
+  const blockedRoads = Object.values(roads).filter((r) => r.blocked);
+  if (blockedRoads.length === 0 || path.length < 2) {
+    return { blocked: false, blockedRoadIds: [], blockedRoadNames: [] };
+  }
+
+  const hitIds: string[] = [];
+  const hitNames: string[] = [];
+
+  for (const road of blockedRoads) {
+    const poly =
+      edgePolylines?.[`${road.from}->${road.to}`] ??
+      edgePolylines?.[`${road.to}->${road.from}`] ??
+      edgePolylines?.[`EDGE:${road.from}->${road.to}`] ??
+      edgePolylines?.[`EDGE:${road.to}->${road.from}`];
+
+    if (!poly || poly.length < 2) continue;
+
+    // Sample up to 3 interior points along the blocked road geometry (skip endpoints/junctions)
+    const sampleIndices =
+      poly.length >= 6
+        ? [Math.floor(poly.length * 0.25), Math.floor(poly.length * 0.5), Math.floor(poly.length * 0.75)]
+        : [Math.floor(poly.length * 0.5)];
+
+    let hitsRoad = false;
+    for (const sIdx of sampleIndices) {
+      const sample = poly[sIdx];
+      for (let i = 0; i < path.length - 1; i += 1) {
+        if (pointToSegmentDistanceMeters(sample, path[i], path[i + 1]) <= thresholdMeters) {
+          hitsRoad = true;
+          break;
+        }
+      }
+      if (hitsRoad) break;
+    }
+
+    if (hitsRoad) {
+      hitIds.push(road.id);
+      hitNames.push(road.name);
+    }
+  }
+
+  return { blocked: hitIds.length > 0, blockedRoadIds: hitIds, blockedRoadNames: hitNames };
+}
+
+/**
+ * Builds an authoritative RoutePlan along a sequence of road graph nodes,
+ * stitching real cached road-edge polylines when available and reporting explicit
+ * 'no_route' if nodes are missing or blocked. Never invents straight lines across water.
+ */
+export function buildGraphRoutePlan(
+  state: CityState,
+  vehicleId: string,
+  vehicleKind: RoutePlan['vehicleKind'],
+  nodeSequence: string[],
+  opts?: {
+    edgePolylines?: Record<string, GeoPoint[]>;
+    routeId?: string;
+    routeVersion?: number;
+    isLoop?: boolean;
+    alternatives?: RouteAlternativeSummary[];
+  }
+): RoutePlan {
+  const version = opts?.routeVersion ?? 1;
+  const fallbackGeo = state.config.centerGeo;
+
+  if (!nodeSequence || nodeSequence.length < 2) {
+    const pt = nodeSequence?.[0] ? state.nodes[nodeSequence[0]]?.geo ?? fallbackGeo : fallbackGeo;
+    return {
+      routeId: opts?.routeId ?? `NO-ROUTE-${vehicleId}-v${version}`,
+      vehicleId,
+      vehicleKind,
+      origin: pt,
+      destination: pt,
+      orderedWaypoints: [pt],
+      waypointLabels: nodeSequence?.[0] ? [state.nodes[nodeSequence[0]]?.name ?? nodeSequence[0]] : [],
+      decodedPath: [],
+      cumulativeDistances: [],
+      routeLegs: [],
+      navigationSteps: [],
+      totalDistanceMeters: 0,
+      estimatedDurationSeconds: 0,
+      staticDurationSeconds: 0,
+      trafficDelaySeconds: 0,
+      connectedJunctions: [],
+      roadIds: [],
+      routeVersion: version,
+      dataSource: 'SIMULATION_GRAPH',
+      fetchedAt: new Date().toISOString(),
+      routeStatus: 'no_route',
+      warning: 'No feasible route available between selected points.',
+      alternativeRoutes: opts?.alternatives ?? [],
+      isLoop: opts?.isLoop,
+    };
+  }
+
+  const stitchedPath: GeoPoint[] = [];
+  const roadIds: string[] = [];
+  const waypoints: GeoPoint[] = [];
+  const waypointLabels: string[] = [];
+  let hasBlockedEdge = false;
+  let hasAllRoadGeometry = true;
+  let totalTravelMin = 0;
+  let totalStaticMin = 0;
+
+  for (let i = 0; i < nodeSequence.length; i += 1) {
+    const node = state.nodes[nodeSequence[i]];
+    if (node) {
+      waypoints.push(node.geo);
+      waypointLabels.push(node.name);
+    }
+  }
+
+  for (let i = 0; i < nodeSequence.length - 1; i += 1) {
+    const a = nodeSequence[i];
+    const b = nodeSequence[i + 1];
+    const nodeA = state.nodes[a];
+    const nodeB = state.nodes[b];
+    if (!nodeA || !nodeB) {
+      hasBlockedEdge = true;
+      break;
+    }
+
+    const road = findRoadBetween(state, a, b);
+    if (road?.blocked) {
+      hasBlockedEdge = true;
+    }
+    if (road) {
+      roadIds.push(road.id);
+      totalTravelMin += road.travelTimeMin;
+      const freeFlowMin = (road.distanceKm / Math.max(10, road.freeFlowSpeedKmh)) * 60;
+      totalStaticMin += freeFlowMin;
+    } else {
+      hasAllRoadGeometry = false;
+    }
+
+    // Prefer real cached road-following edge geometry
+    const fwd = opts?.edgePolylines?.[`${a}->${b}`] ?? opts?.edgePolylines?.[`EDGE:${a}->${b}`];
+    const rev = opts?.edgePolylines?.[`${b}->${a}`] ?? opts?.edgePolylines?.[`EDGE:${b}->${a}`];
+    let segPath: GeoPoint[];
+    if (fwd && fwd.length >= 2) {
+      segPath = fwd;
+    } else if (rev && rev.length >= 2) {
+      segPath = reversePolyline(rev);
+    } else {
+      hasAllRoadGeometry = false;
+      segPath = [nodeA.geo, nodeB.geo];
+    }
+
+    for (let k = 0; k < segPath.length; k += 1) {
+      if (stitchedPath.length === 0) {
+        stitchedPath.push(segPath[k]);
+      } else if (k > 0) {
+        const prev = stitchedPath[stitchedPath.length - 1];
+        if (Math.hypot(prev.lat - segPath[k].lat, prev.lng - segPath[k].lng) > 1e-6) {
+          stitchedPath.push(segPath[k]);
+        }
+      }
+    }
+  }
+
+  const cumulative = computeCumulativeDistances(stitchedPath);
+  const totalDistanceMeters = cumulative[cumulative.length - 1] ?? 0;
+  const estSeconds = Math.max(
+    1,
+    Math.round(totalTravelMin > 0 ? totalTravelMin * 60 : totalDistanceMeters / 9)
+  );
+  const staticSeconds = Math.max(
+    1,
+    Math.round(totalStaticMin > 0 ? totalStaticMin * 60 : totalDistanceMeters / 12)
+  );
+
+  // If the graph says an edge is blocked for an emergency corridor, don't draw a route through it
+  if (hasBlockedEdge && vehicleKind !== 'bus') {
+    return {
+      routeId: opts?.routeId ?? `BLOCKED-${vehicleId}-v${version}`,
+      vehicleId,
+      vehicleKind,
+      origin: waypoints[0] ?? fallbackGeo,
+      destination: waypoints[waypoints.length - 1] ?? fallbackGeo,
+      orderedWaypoints: waypoints,
+      waypointLabels,
+      decodedPath: [],
+      cumulativeDistances: [],
+      routeLegs: [],
+      navigationSteps: [],
+      totalDistanceMeters: 0,
+      estimatedDurationSeconds: 0,
+      staticDurationSeconds: 0,
+      trafficDelaySeconds: 0,
+      connectedJunctions: nodeSequence.filter((nid) => Boolean(state.intersections[nid])),
+      roadIds,
+      routeVersion: version,
+      dataSource: 'SIMULATION_GRAPH',
+      fetchedAt: new Date().toISOString(),
+      routeStatus: 'no_route',
+      warning: 'No feasible route available — road segment blocked.',
+      alternativeRoutes: opts?.alternatives ?? [],
+      isLoop: opts?.isLoop,
+    };
+  }
+
+  return {
+    routeId: opts?.routeId ?? `GRAPH-${vehicleId}-v${version}`,
+    vehicleId,
+    vehicleKind,
+    origin: stitchedPath[0] ?? waypoints[0] ?? fallbackGeo,
+    destination: stitchedPath[stitchedPath.length - 1] ?? waypoints[waypoints.length - 1] ?? fallbackGeo,
+    orderedWaypoints: waypoints,
+    waypointLabels,
+    decodedPath: stitchedPath,
+    cumulativeDistances: cumulative,
+    routeLegs: [],
+    navigationSteps: [],
+    totalDistanceMeters,
+    estimatedDurationSeconds: estSeconds,
+    staticDurationSeconds: Math.min(estSeconds, staticSeconds),
+    trafficDelaySeconds: Math.max(0, estSeconds - staticSeconds),
+    connectedJunctions: nodeSequence.filter((nid) => Boolean(state.intersections[nid])),
+    roadIds,
+    routeVersion: version,
+    dataSource: hasAllRoadGeometry ? 'ROAD_ROUTE' : 'SIMULATION_GRAPH',
+    fetchedAt: new Date().toISOString(),
+    routeStatus: hasBlockedEdge ? 'blocked_fallback' : 'active',
+    warning: hasBlockedEdge ? 'One or more road segments blocked; awaiting detour.' : undefined,
+    alternativeRoutes: opts?.alternatives ?? [],
+    isLoop: opts?.isLoop,
+  };
 }

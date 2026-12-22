@@ -2,8 +2,8 @@ import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   Crosshair,
   Layers,
-  Minus,
-  Plus,
+  Maximize2,
+  Navigation,
   RotateCcw,
   Satellite,
   Map as MapIcon,
@@ -490,6 +490,9 @@ export function CityMap() {
     resetMapOverview,
     followVehicle,
     setFollowVehicle,
+    followPausedByUser,
+    recenterFollowVehicle,
+    requestFitRoute,
     reportIncidentMode,
     setReportIncidentMode,
     focusJunction,
@@ -538,20 +541,44 @@ export function CityMap() {
                 ? verifiedCount > 0
                   ? `GOOGLE MAPS · ${verifiedCount}/${totalCount} PLACES`
                   : 'GOOGLE MAPS LIVE'
-                : 'SCHEMATIC FALLBACK · SIMULATED'}
+                : 'SCHEMATIC FALLBACK · SIMULATED TRACKING'}
             </span>
           </div>
         )}
 
         {followVehicle && (
-          <button
-            type="button"
-            onClick={() => setFollowVehicle(null)}
-            className="pointer-events-auto flex items-center gap-1.5 px-2.5 py-1 text-[11px] font-medium rounded bg-blue-950/90 border border-blue-400/60 text-blue-100 hover:bg-blue-900 cursor-pointer"
-          >
-            <Crosshair className="w-3 h-3" />
-            <span>Following {followVehicle.id} · Exit</span>
-          </button>
+          <div className="pointer-events-auto flex items-center gap-1">
+            <button
+              type="button"
+              onClick={() => setFollowVehicle(null)}
+              className="flex items-center gap-1.5 px-2.5 py-1 text-[11px] font-medium rounded bg-blue-950/90 border border-blue-400/60 text-blue-100 hover:bg-blue-900 cursor-pointer"
+            >
+              <Crosshair className="w-3 h-3" />
+              <span>
+                {followPausedByUser
+                  ? `Paused · ${followVehicle.id}`
+                  : `Following ${followVehicle.id}`} · Exit
+              </span>
+            </button>
+            {followPausedByUser && (
+              <button
+                type="button"
+                onClick={recenterFollowVehicle}
+                className="flex items-center gap-1 px-2 py-1 text-[11px] font-semibold rounded bg-sky-500 text-[#0B1018] hover:bg-sky-400 cursor-pointer shadow"
+              >
+                <Navigation className="w-3 h-3" />
+                <span>Recenter</span>
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={() => requestFitRoute(followVehicle.id)}
+              className="flex items-center gap-1 px-2 py-1 text-[11px] font-medium rounded bg-[#111925]/95 border border-[#263344] text-slate-200 hover:bg-[#182332] cursor-pointer"
+            >
+              <Maximize2 className="w-3 h-3 text-[#38BDF8]" />
+              <span>Fit Route</span>
+            </button>
+          </div>
         )}
 
         {reportIncidentMode && (

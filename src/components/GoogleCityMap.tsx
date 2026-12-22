@@ -6,13 +6,21 @@ import {
   useMapsLibrary,
 } from '@vis.gl/react-google-maps';
 import { useCity } from '../store/cityStore';
-import type { GeoPoint } from '../types/city';
+import type { GeoPoint, RoutePlan, VehicleAnimationState } from '../types/city';
 import { getRiskColor } from '../engines/riskEngine';
+import { VehicleAnimationEngine } from '../engines/vehicleAnimationEngine';
 import {
-  computeHeadingDeg,
-  computeRouteLengthMeters,
-  interpolateAlongPolyline,
+  buildAuthoritativeBusRoutePlan,
+  buildAuthoritativeEmergencyRoutePlan,
+  fetchRoadGeometry,
+  getDirectedEdgePolyline,
+  prefetchRoadEdgePolylines,
+} from '../services/routingService';
+import {
+  computeCumulativeDistances,
+  slicePolylineByDistance,
 } from '../utils/geoInterpolation';
+import { buildVehicleSvgMarkup, type VehicleIconKind } from './VehicleMarkerIcons';
 
 interface LiveMapInnerProps {
   onMapError?: () => void;
@@ -47,9 +55,15 @@ function PlacesCoordinateResolver() {
     inFlightRef.current = true;
     resolvedCityRef.current = cityId;
 
-    const cacheKey = `nagarsetu_places_v2_${cityId}`;
+    const cacheKey = `nagarsetu_places_v3_${cityId}`;
+    const cooldownKey = `nagarsetu_places_cooldown_${cityId}`;
     try {
-      const cached = sessionStorage.getItem(cacheKey);
+      const cd = Number(sessionStorage.getItem(cooldownKey) ?? '0');
+      if (cd > Date.now()) {
+        inFlightRef.current = false;
+        return;
+      }
+      const cached = localStorage.getItem(cacheKey) ?? sessionStorage.getItem(cacheKey);
       if (cached) {
         const parsed = JSON.parse(cached) as Array<{
           nodeId: string;
@@ -95,10 +109,16 @@ function PlacesCoordinateResolver() {
               displayName: match.displayName ?? node.name,
             });
           }
+          // Gentle spacing to avoid triggering demo Places QPS burst limits
+          await new Promise((r) => setTimeout(r, 400));
         } catch (err) {
           const msg = String(err);
           if (msg.includes('RESOURCE_EXHAUSTED') || msg.includes('OVER_QUERY_LIMIT') || msg.includes('429')) {
-            window.dispatchEvent(new CustomEvent('gmp-quota-exceeded'));
+            try {
+              sessionStorage.setItem(cooldownKey, String(Date.now() + 15 * 60_000));
+            } catch {
+              // ignore
+            }
             break;
           }
         }
@@ -107,9 +127,9 @@ function PlacesCoordinateResolver() {
       if (!cancelled && updates.length > 0) {
         applyRef.current(updates);
         try {
-          sessionStorage.setItem(cacheKey, JSON.stringify(updates));
+          localStorage.setItem(cacheKey, JSON.stringify(updates));
         } catch {
-          // ignore session storage error
+          // ignore storage quota error
         }
       }
       inFlightRef.current = false;
@@ -126,30 +146,129 @@ function PlacesCoordinateResolver() {
 }
 
 /**
- * Imperative Google Maps layers stored cleanly in useRef (TrafficLayer, Polylines, Circles).
+ * Prefetches real road-following polylines for every Visakhapatnam road edge,
+ * ordered multi-stop bus routes, and active emergency corridors (deduplicated & cached).
  */
-function ImperativeMapOverlays() {
-  const map = useMap();
+function RoadGeometryPrefetcher() {
   const routesLib = useMapsLibrary('routes');
+  const { state, liveRoutesCache, cacheLiveRoute } = useCity();
+  const startedCityRef = useRef<string | null>(null);
+  const fetchedCorridorsRef = useRef<Record<string, boolean>>({});
+  const cacheRouteRef = useRef(cacheLiveRoute);
+  cacheRouteRef.current = cacheLiveRoute;
+  const cacheRef = useRef(liveRoutesCache);
+  cacheRef.current = liveRoutesCache;
+
+  // 1. Prefetch road-edge polylines once per city
+  useEffect(() => {
+    if (!routesLib) return;
+    if (startedCityRef.current === state.config.cityId) return;
+    startedCityRef.current = state.config.cityId;
+    let cancelled = false;
+
+    void prefetchRoadEdgePolylines(
+      state,
+      cacheRef.current,
+      routesLib,
+      (entry) => cacheRouteRef.current(entry),
+      () => cancelled
+    );
+
+    return () => {
+      cancelled = true;
+    };
+  }, [routesLib, state.config.cityId, state]);
+
+  // 2. Fetch full multi-stop ordered bus routes & active emergency corridors
+  useEffect(() => {
+    if (!routesLib) return;
+    let cancelled = false;
+
+    const loadRoutes = async () => {
+      // Emergency corridors first (highest operational priority)
+      const activeIncidents = Object.values(state.incidents).filter(
+        (i) => i.status !== 'resolved' && i.plannedRoute && i.plannedRoute.nodeSequence.length >= 2
+      );
+      for (const inc of activeIncidents) {
+        if (cancelled) return;
+        const seq = inc.plannedRoute!.nodeSequence;
+        const key = `CORR:${inc.id}:${seq.join('-')}`;
+        if (fetchedCorridorsRef.current[key] || cacheRef.current[key]?.path?.length >= 2) continue;
+        fetchedCorridorsRef.current[key] = true;
+
+        const pts = seq
+          .map((nid) => state.nodes[nid]?.geo)
+          .filter((g): g is GeoPoint => Boolean(g));
+        if (pts.length < 2) continue;
+
+        const entry = await fetchRoadGeometry({
+          cacheKey: key,
+          origin: pts[0],
+          destination: pts[pts.length - 1],
+          intermediates: pts.slice(1, -1),
+          computeAlternativeRoutes: pts.length === 2,
+          routingPreference: 'TRAFFIC_AWARE',
+          routesLib,
+        });
+        if (entry && !cancelled) cacheRouteRef.current(entry);
+      }
+
+      // Multi-stop ordered bus routes
+      for (const route of Object.values(state.routes)) {
+        if (cancelled) return;
+        const seq =
+          route.detourNodeSequence && route.detourNodeSequence.length >= 2
+            ? route.detourNodeSequence
+            : route.nodeSequence;
+        const key = `BUS:${route.id}:${seq.join('-')}`;
+        if (fetchedCorridorsRef.current[key] || cacheRef.current[key]?.path?.length >= 2) continue;
+        fetchedCorridorsRef.current[key] = true;
+
+        const pts = seq
+          .map((nid) => state.nodes[nid]?.geo)
+          .filter((g): g is GeoPoint => Boolean(g));
+        if (pts.length < 2) continue;
+
+        const entry = await fetchRoadGeometry({
+          cacheKey: key,
+          origin: pts[0],
+          destination: pts[pts.length - 1],
+          intermediates: pts.slice(1, -1),
+          computeAlternativeRoutes: false,
+          routingPreference: 'TRAFFIC_UNAWARE',
+          routesLib,
+        });
+        if (entry && !cancelled) cacheRouteRef.current(entry);
+      }
+    };
+
+    void loadRoutes();
+    return () => {
+      cancelled = true;
+    };
+  }, [routesLib, state.incidents, state.routes, state.nodes]);
+
+  return null;
+}
+
+/**
+ * Draws road congestion overlays (using real road-edge polylines),
+ * blocked road red dashed lines, focused junction ring, and native TrafficLayer.
+ */
+function RoadNetworkOverlays({ zoom }: { zoom: number }) {
+  const map = useMap();
   const {
     state,
     layers,
     liveRoutesCache,
-    cacheLiveRoute,
     focusedJunctionId,
     setSelectedAsset,
   } = useCity();
 
   const trafficLayerRef = useRef<google.maps.TrafficLayer | null>(null);
   const roadPolylinesRef = useRef<google.maps.Polyline[]>([]);
-  const corridorPolylinesRef = useRef<google.maps.Polyline[]>([]);
   const focusCircleRef = useRef<google.maps.Circle | null>(null);
-  const fetchedKeysRef = useRef<Record<string, boolean>>({});
-  const inFlightKeysRef = useRef<Record<string, boolean>>({});
-  const cacheRouteRef = useRef(cacheLiveRoute);
-  cacheRouteRef.current = cacheLiveRoute;
 
-  // Toggle native Google Maps Traffic Layer
   useEffect(() => {
     if (!map) return;
     if (!trafficLayerRef.current) {
@@ -161,11 +280,9 @@ function ImperativeMapOverlays() {
     };
   }, [map, layers.liveTraffic]);
 
-  // Draw road corridor congestion overlays
   useEffect(() => {
     roadPolylinesRef.current.forEach((p) => p.setMap(null));
     roadPolylinesRef.current = [];
-
     if (!map || (!layers.roads && !layers.congestion && !layers.roadClosures)) return;
 
     const list: google.maps.Polyline[] = [];
@@ -176,10 +293,11 @@ function ImperativeMapOverlays() {
       const to = state.nodes[road.to];
       if (!from || !to) continue;
 
-      const cacheKey = `${road.from}->${road.to}`;
-      const cached = liveRoutesCache[cacheKey];
-      const path = cached?.path ?? [from.geo, to.geo];
+      // Strictly use real road-following polyline geometry on Google Maps (never draw straight chords across water/buildings)
+      const cachedEdge = getDirectedEdgePolyline(liveRoutesCache, road.from, road.to);
+      if (!cachedEdge) continue;
 
+      const path = cachedEdge;
       const color = road.blocked
         ? '#EF4444'
         : layers.congestion
@@ -192,14 +310,44 @@ function ImperativeMapOverlays() {
                 : '#22C55E'
           : '#334155';
 
+      // Subtle dark casing for blocked roads for crisp contrast
+      if (road.blocked) {
+        const casing = new google.maps.Polyline({
+          path,
+          strokeColor: '#0B1018',
+          strokeOpacity: 0.75,
+          strokeWeight: 8,
+          map,
+          clickable: false,
+          zIndex: 28,
+        });
+        list.push(casing);
+      }
+
       const line = new google.maps.Polyline({
         path,
         strokeColor: color,
-        strokeOpacity: road.blocked ? 0.95 : layers.congestion ? 0.65 : 0.35,
-        strokeWeight: road.blocked ? 5 : road.congestionLevel >= 0.6 ? 4 : 2.5,
+        strokeOpacity: road.blocked ? 0 : zoom >= 13 ? 0.65 : 0.48,
+        strokeWeight: road.blocked ? 5 : road.congestionLevel >= 0.6 ? 4 : 2.8,
+        ...(road.blocked
+          ? {
+              icons: [
+                {
+                  icon: {
+                    path: 'M 0,-1 0,1',
+                    strokeOpacity: 1,
+                    strokeColor: '#EF4444',
+                    scale: 3.5,
+                  },
+                  offset: '0',
+                  repeat: '16px',
+                },
+              ],
+            }
+          : {}),
         map,
         clickable: true,
-        zIndex: road.blocked ? 30 : 5,
+        zIndex: road.blocked ? 30 : 6,
       });
       line.addListener('click', () => {
         setSelectedAsset({ kind: 'road', id: road.id });
@@ -213,6 +361,7 @@ function ImperativeMapOverlays() {
     };
   }, [
     map,
+    zoom,
     state.roads,
     state.nodes,
     layers.roads,
@@ -222,102 +371,6 @@ function ImperativeMapOverlays() {
     setSelectedAsset,
   ]);
 
-  // Draw active emergency corridor polylines & fetch real road paths via Routes SDK
-  useEffect(() => {
-    corridorPolylinesRef.current.forEach((p) => p.setMap(null));
-    corridorPolylinesRef.current = [];
-    if (!map || !layers.corridors) return;
-
-    const activeIncidents = Object.values(state.incidents).filter(
-      (i) => i.status !== 'resolved' && i.plannedRoute && i.plannedRoute.nodeSequence.length >= 2
-    );
-
-    const lines: google.maps.Polyline[] = [];
-    for (const inc of activeIncidents) {
-      const nodesSeq = inc.plannedRoute!.nodeSequence;
-      const routeKey = `CORR:${inc.id}:${nodesSeq.join('-')}`;
-      const cached = liveRoutesCache[routeKey];
-
-      const fallbackPath = nodesSeq
-        .map((nid) => state.nodes[nid]?.geo)
-        .filter((p): p is GeoPoint => Boolean(p));
-
-      const path = cached?.path ?? fallbackPath;
-      if (path.length >= 2) {
-        const line = new google.maps.Polyline({
-          path,
-          strokeColor: inc.status === 'dispatched' ? '#3B82F6' : '#38BDF8',
-          strokeOpacity: inc.status === 'dispatched' ? 0.95 : 0.72,
-          strokeWeight: inc.status === 'dispatched' ? 6 : 4,
-          map,
-          zIndex: 40,
-        });
-        lines.push(line);
-      }
-
-      // Fetch real road-following polyline once per unique corridor key
-      if (
-        routesLib &&
-        !cached &&
-        !fetchedKeysRef.current[routeKey] &&
-        !inFlightKeysRef.current[routeKey] &&
-        fallbackPath.length >= 2
-      ) {
-        inFlightKeysRef.current[routeKey] = true;
-        const origin = fallbackPath[0];
-        const destination = fallbackPath[fallbackPath.length - 1];
-        const intermediates = fallbackPath
-          .slice(1, -1)
-          .map((loc) => ({ location: loc }));
-
-        routesLib.Route.computeRoutes({
-          origin,
-          destination,
-          ...(intermediates.length > 0 ? { intermediates } : {}),
-          travelMode: 'DRIVING' as google.maps.TravelMode,
-          fields: ['path', 'distanceMeters', 'durationMillis'],
-        })
-          .then(({ routes }) => {
-            fetchedKeysRef.current[routeKey] = true;
-            delete inFlightKeysRef.current[routeKey];
-            const first = routes?.[0];
-            if (first?.path && first.path.length > 1) {
-              const pts = first.path.map((p: google.maps.LatLng | google.maps.LatLngLiteral) => ({
-                lat: typeof (p as google.maps.LatLng).lat === 'function'
-                  ? (p as google.maps.LatLng).lat()
-                  : (p as google.maps.LatLngLiteral).lat,
-                lng: typeof (p as google.maps.LatLng).lng === 'function'
-                  ? (p as google.maps.LatLng).lng()
-                  : (p as google.maps.LatLngLiteral).lng,
-              }));
-              cacheRouteRef.current({
-                key: routeKey,
-                path: pts,
-                distanceMeters: first.distanceMeters ?? 0,
-                durationSeconds: Math.round((first.durationMillis ?? 0) / 1000),
-                fetchedAt: new Date().toLocaleTimeString(),
-                source: 'LIVE',
-              });
-            }
-          })
-          .catch((err) => {
-            fetchedKeysRef.current[routeKey] = true;
-            delete inFlightKeysRef.current[routeKey];
-            const msg = String(err);
-            if (msg.includes('RESOURCE_EXHAUSTED') || msg.includes('429')) {
-              window.dispatchEvent(new CustomEvent('gmp-quota-exceeded'));
-            }
-          });
-      }
-    }
-
-    corridorPolylinesRef.current = lines;
-    return () => {
-      lines.forEach((p) => p.setMap(null));
-    };
-  }, [map, routesLib, state.incidents, state.nodes, layers.corridors, liveRoutesCache]);
-
-  // Draw monitoring hub radius ring around focused junction (not big city sectors)
   useEffect(() => {
     focusCircleRef.current?.setMap(null);
     focusCircleRef.current = null;
@@ -329,7 +382,7 @@ function ImperativeMapOverlays() {
       center: inter.geo,
       radius: inter.monitoringRadiusMeters ?? 650,
       strokeColor: getRiskColor(inter.risk?.alertLevel ?? 'normal'),
-      strokeOpacity: 0.75,
+      strokeOpacity: 0.7,
       strokeWeight: 1.5,
       fillColor: getRiskColor(inter.risk?.alertLevel ?? 'normal'),
       fillOpacity: 0.08,
@@ -345,14 +398,585 @@ function ImperativeMapOverlays() {
   return null;
 }
 
+interface MarkerRecord {
+  marker: google.maps.marker.AdvancedMarkerElement;
+  rootEl: HTMLDivElement;
+  iconWrapEl: HTMLDivElement;
+  labelEl: HTMLDivElement;
+  lastStyleKey: string;
+}
+
+/**
+ * Single centralized animation controller + layered authoritative route rendering.
+ * Runs ONE requestAnimationFrame loop that imperatively updates AdvancedMarkerElement
+ * positions & SVG rotation with ZERO marker recreation and ZERO full React re-renders per frame.
+ */
+function VehicleAnimationLayer({ zoom }: { zoom: number }) {
+  const map = useMap();
+  const markerLib = useMapsLibrary('marker');
+  const {
+    state,
+    layers,
+    selectedAsset,
+    setSelectedAsset,
+    liveRoutesCache,
+    followVehicle,
+    followPausedByUser,
+    setVehicleRoutePlan,
+    updateVehicleSnapshots,
+    preferredAlternativeByVehicle,
+    routePlans,
+  } = useCity();
+
+  const engineRef = useRef<VehicleAnimationEngine>(new VehicleAnimationEngine());
+  const markersRef = useRef<Map<string, MarkerRecord>>(new Map());
+  const layeredPolylinesRef = useRef<google.maps.Polyline[]>([]);
+  const endpointMarkersRef = useRef<google.maps.marker.AdvancedMarkerElement[]>([]);
+
+  const stateRef = useRef(state);
+  stateRef.current = state;
+  const followRef = useRef(followVehicle);
+  followRef.current = followVehicle;
+  const followPausedRef = useRef(followPausedByUser);
+  followPausedRef.current = followPausedByUser;
+  const selectedRef = useRef(selectedAsset);
+  selectedRef.current = selectedAsset;
+  const layersRef = useRef(layers);
+  layersRef.current = layers;
+  const zoomRef = useRef(zoom);
+  zoomRef.current = zoom;
+  const updateSnapshotsRef = useRef(updateVehicleSnapshots);
+  updateSnapshotsRef.current = updateVehicleSnapshots;
+  const setRoutePlanRef = useRef(setVehicleRoutePlan);
+  setRoutePlanRef.current = setVehicleRoutePlan;
+  const versionMapRef = useRef<Record<string, number>>({});
+
+  // Sync authoritative RoutePlans whenever state topology, incidents, closures, or cached polylines change
+  const roadsBlockedSig = useMemo(
+    () =>
+      Object.values(state.roads)
+        .filter((r) => r.blocked)
+        .map((r) => r.id)
+        .sort()
+        .join(','),
+    [state.roads]
+  );
+
+  const incidentsSig = useMemo(
+    () =>
+      Object.values(state.incidents)
+        .filter((i) => i.status !== 'resolved')
+        .map((i) => `${i.id}:${i.status}:${i.plannedRoute?.nodeSequence.join('-') ?? ''}`)
+        .join('|'),
+    [state.incidents]
+  );
+
+  useEffect(() => {
+    const engine = engineRef.current;
+
+    // 1. Buses
+    const buses = Object.values(state.buses);
+    buses.forEach((bus, idx) => {
+      const nextVer = (versionMapRef.current[bus.id] ?? 0) + 1;
+      const plan = buildAuthoritativeBusRoutePlan(
+        state,
+        bus.routeId,
+        bus.id,
+        liveRoutesCache,
+        nextVer
+      );
+      const prevPlan = engine.getRoutePlan(bus.id);
+      if (
+        !prevPlan ||
+        prevPlan.decodedPath.length !== plan.decodedPath.length ||
+        prevPlan.routeStatus !== plan.routeStatus ||
+        prevPlan.dataSource !== plan.dataSource
+      ) {
+        versionMapRef.current[bus.id] = nextVer;
+        const spreadRatio = ((idx * 0.27) + bus.progressOnEdge * 0.1) % 0.92;
+        engine.syncVehicleRoute(bus.id, 'bus', plan, spreadRatio, bus.availability !== 'maintenance');
+        setRoutePlanRef.current(bus.id, plan);
+      }
+    });
+
+    // 2. Emergency Resources (Ambulances / Fire / Rescue)
+    Object.values(state.resources).forEach((res) => {
+      const nextVer = (versionMapRef.current[res.id] ?? 0) + 1;
+      let plan = buildAuthoritativeEmergencyRoutePlan(state, res.id, liveRoutesCache, nextVer);
+
+      // Respect operator-selected alternative route if available
+      const prefIdx = preferredAlternativeByVehicle[res.id];
+      if (
+        typeof prefIdx === 'number' &&
+        prefIdx > 0 &&
+        plan.alternativeRoutes[prefIdx] &&
+        !plan.alternativeRoutes[prefIdx].blockedByClosures &&
+        plan.alternativeRoutes[prefIdx].decodedPath.length >= 2
+      ) {
+        const chosen = plan.alternativeRoutes[prefIdx];
+        plan = {
+          ...plan,
+          routeId: `${plan.routeId}-ALT${prefIdx}`,
+          decodedPath: chosen.decodedPath,
+          cumulativeDistances: computeCumulativeDistances(chosen.decodedPath),
+          totalDistanceMeters: chosen.distanceMeters,
+          estimatedDurationSeconds: chosen.durationSeconds,
+          staticDurationSeconds: chosen.staticDurationSeconds,
+          trafficDelaySeconds: chosen.trafficDelaySeconds,
+          activeAlternativeIndex: prefIdx,
+        };
+      }
+
+      const prevPlan = engine.getRoutePlan(res.id);
+      if (
+        !prevPlan ||
+        prevPlan.routeId !== plan.routeId ||
+        prevPlan.decodedPath.length !== plan.decodedPath.length ||
+        prevPlan.routeStatus !== plan.routeStatus ||
+        prevPlan.dataSource !== plan.dataSource
+      ) {
+        versionMapRef.current[res.id] = nextVer;
+        engine.syncVehicleRoute(res.id, 'resource', plan, 0, res.available);
+        setRoutePlanRef.current(res.id, plan);
+      }
+    });
+  }, [
+    state.buses,
+    state.resources,
+    state.routes,
+    state.nodes,
+    roadsBlockedSig,
+    incidentsSig,
+    liveRoutesCache,
+    preferredAlternativeByVehicle,
+    state,
+  ]);
+
+  // Draw clean layered polylines for selected vehicle & active emergency corridors
+  const drawLayeredRoutes = useRef<() => void>(() => {});
+  drawLayeredRoutes.current = () => {
+    layeredPolylinesRef.current.forEach((p) => p.setMap(null));
+    layeredPolylinesRef.current = [];
+    endpointMarkersRef.current.forEach((m) => {
+      m.map = null;
+    });
+    endpointMarkersRef.current = [];
+    if (!map) return;
+
+    const curLayers = layersRef.current;
+    const curSel = selectedRef.current;
+    const curZoom = zoomRef.current;
+    const engine = engineRef.current;
+    const createdLines: google.maps.Polyline[] = [];
+    const createdEndpoints: google.maps.marker.AdvancedMarkerElement[] = [];
+
+    const addEndpointMarker = (pos: GeoPoint, kind: 'origin' | 'dest', label: string) => {
+      if (!markerLib?.AdvancedMarkerElement) return;
+      const el = document.createElement('div');
+      el.className = 'flex items-center justify-center rounded-full shadow-md border-2 border-[#0B1018]';
+      el.style.width = kind === 'origin' ? '12px' : '16px';
+      el.style.height = kind === 'origin' ? '12px' : '16px';
+      el.style.backgroundColor = kind === 'origin' ? '#38BDF8' : '#22C55E';
+      el.title = label;
+      const mk = new markerLib.AdvancedMarkerElement({
+        map,
+        position: pos,
+        content: el,
+        zIndex: 42,
+      });
+      createdEndpoints.push(mk);
+    };
+
+    const drawRouteStack = (
+      plan: RoutePlan,
+      vehicleState: VehicleAnimationState | undefined,
+      color: string,
+      isEmphasized: boolean
+    ) => {
+      if (plan.decodedPath.length < 2 || plan.routeStatus === 'no_route') return;
+
+      // Muted grey alternative routes first (when vehicle is selected)
+      if (isEmphasized && plan.alternativeRoutes.length > 1) {
+        plan.alternativeRoutes.forEach((alt, idx) => {
+          if (idx === (plan.activeAlternativeIndex ?? 0) || alt.decodedPath.length < 2) return;
+          createdLines.push(
+            new google.maps.Polyline({
+              path: alt.decodedPath,
+              strokeColor: alt.blockedByClosures ? '#7F1D1D' : '#64748B',
+              strokeOpacity: alt.blockedByClosures ? 0.55 : 0.45,
+              strokeWeight: 3.5,
+              map,
+              clickable: false,
+              zIndex: 20,
+            })
+          );
+        });
+      }
+
+      const distAlong = vehicleState?.distanceOnRouteMeters ?? 0;
+      const hasSplit = isEmphasized && distAlong > 5 && plan.cumulativeDistances.length >= 2;
+      const completedPath = hasSplit
+        ? slicePolylineByDistance(plan.decodedPath, plan.cumulativeDistances, 0, distAlong)
+        : [];
+      const remainingPath = hasSplit
+        ? slicePolylineByDistance(plan.decodedPath, plan.cumulativeDistances, distAlong)
+        : plan.decodedPath;
+
+      // 1. Subtle dark outer outline
+      createdLines.push(
+        new google.maps.Polyline({
+          path: plan.decodedPath,
+          strokeColor: '#020617',
+          strokeOpacity: isEmphasized ? 0.72 : 0.42,
+          strokeWeight: isEmphasized ? 9 : 5.5,
+          map,
+          clickable: false,
+          zIndex: isEmphasized ? 34 : 24,
+        })
+      );
+
+      // 2. Muted completed segment
+      if (completedPath.length >= 2) {
+        createdLines.push(
+          new google.maps.Polyline({
+            path: completedPath,
+            strokeColor: '#475569',
+            strokeOpacity: 0.78,
+            strokeWeight: 5,
+            map,
+            clickable: false,
+            zIndex: isEmphasized ? 36 : 25,
+          })
+        );
+      }
+
+      // 3. Remaining route line with crisp directional arrows
+      if (remainingPath.length >= 2) {
+        createdLines.push(
+          new google.maps.Polyline({
+            path: remainingPath,
+            strokeColor: color,
+            strokeOpacity: isEmphasized ? 0.96 : 0.7,
+            strokeWeight: isEmphasized ? 5.5 : 3.2,
+            icons: isEmphasized
+              ? [
+                  {
+                    icon: {
+                      path: google.maps.SymbolPath.FORWARD_CLOSED_ARROW,
+                      scale: 2.3,
+                      fillColor: '#F8FAFC',
+                      fillOpacity: 0.95,
+                      strokeColor: color,
+                      strokeWeight: 0.8,
+                    },
+                    offset: '28px',
+                    repeat: '110px',
+                  },
+                ]
+              : undefined,
+            map,
+            clickable: false,
+            zIndex: isEmphasized ? 38 : 26,
+          })
+        );
+      }
+
+      if (isEmphasized) {
+        addEndpointMarker(plan.origin, 'origin', `Origin: ${plan.waypointLabels[0] ?? 'Start'}`);
+        if (!plan.isLoop) {
+          addEndpointMarker(
+            plan.destination,
+            'dest',
+            `Destination: ${plan.waypointLabels[plan.waypointLabels.length - 1] ?? 'End'}`
+          );
+        }
+      }
+    };
+
+    // Active emergency corridors (always visible when layer enabled)
+    if (curLayers.corridors) {
+      Object.values(stateRef.current.resources).forEach((res) => {
+        if (res.status !== 'en_route' && !(curSel?.kind === 'resource' && curSel.id === res.id)) {
+          return;
+        }
+        const plan = engine.getRoutePlan(res.id);
+        if (!plan || plan.decodedPath.length < 2) return;
+        const selected = curSel?.kind === 'resource' && curSel.id === res.id;
+        drawRouteStack(
+          plan,
+          engine.getVehicleState(res.id),
+          res.type === 'fire_unit' ? '#EF4444' : '#3B82F6',
+          selected || res.status === 'en_route'
+        );
+      });
+    }
+
+    // Selected bus route (always highlighted) + subtle unselected bus routes at neighborhood zoom+
+    if (curSel?.kind === 'bus') {
+      const plan = engine.getRoutePlan(curSel.id);
+      if (plan) {
+        drawRouteStack(plan, engine.getVehicleState(curSel.id), '#38BDF8', true);
+      }
+    } else if (curLayers.buses && curZoom >= 14 && !curSel) {
+      const shownRoutes = new Set<string>();
+      Object.values(stateRef.current.buses).forEach((bus) => {
+        if (shownRoutes.has(bus.routeId)) return;
+        shownRoutes.add(bus.routeId);
+        const plan = engine.getRoutePlan(bus.id);
+        if (plan) {
+          createdLines.push(
+            new google.maps.Polyline({
+              path: plan.decodedPath,
+              strokeColor: '#38BDF8',
+              strokeOpacity: 0.2,
+              strokeWeight: 2,
+              map,
+              clickable: false,
+              zIndex: 8,
+            })
+          );
+        }
+      });
+    }
+
+    layeredPolylinesRef.current = createdLines;
+    endpointMarkersRef.current = createdEndpoints;
+  };
+
+  useEffect(() => {
+    drawLayeredRoutes.current();
+    return () => {
+      layeredPolylinesRef.current.forEach((p) => p.setMap(null));
+      layeredPolylinesRef.current = [];
+      endpointMarkersRef.current.forEach((m) => {
+        m.map = null;
+      });
+      endpointMarkersRef.current = [];
+    };
+  }, [map, markerLib, routePlans, selectedAsset, layers.corridors, layers.buses, zoom]);
+
+  // Single centralized requestAnimationFrame loop driving ALL vehicle markers imperatively
+  useEffect(() => {
+    if (!map || !markerLib?.AdvancedMarkerElement) return;
+    const AdvancedMarkerElement = markerLib.AdvancedMarkerElement;
+    const markers = markersRef.current;
+    const prefersReducedMotion =
+      typeof window !== 'undefined' &&
+      window.matchMedia?.('(prefers-reduced-motion: reduce)').matches;
+
+    let rafId = 0;
+    let lastTs = performance.now();
+    let lastSnapshotPushTs = 0;
+    let lastPolylineSplitTs = 0;
+    let lastCameraPanTs = 0;
+
+    const ensureMarker = (
+      id: string,
+      kind: 'bus' | 'resource',
+      iconKind: VehicleIconKind,
+      color: string,
+      label: string,
+      selected: boolean,
+      activePulse: boolean,
+      pos: GeoPoint,
+      showBadge: boolean
+    ): MarkerRecord => {
+      const styleKey = `${iconKind}|${color}|${label}|${selected ? 1 : 0}|${activePulse ? 1 : 0}|${showBadge ? 1 : 0}`;
+      let rec = markers.get(id);
+      if (!rec) {
+        const rootEl = document.createElement('div');
+        rootEl.style.cssText =
+          'position:relative;display:flex;align-items:center;justify-content:center;cursor:pointer;user-select:none;';
+        const iconWrapEl = document.createElement('div');
+        iconWrapEl.style.cssText =
+          'width:30px;height:30px;display:flex;align-items:center;justify-content:center;transform-origin:center center;will-change:transform;';
+        const labelEl = document.createElement('div');
+        labelEl.style.cssText =
+          'position:absolute;top:29px;left:50%;transform:translateX(-50%);padding:1px 5px;border-radius:4px;font-family:"IBM Plex Mono",monospace;font-size:9px;font-weight:700;white-space:nowrap;border:1px solid #263344;background:rgba(11,16,24,0.92);color:#F1F5F9;box-shadow:0 1px 4px rgba(0,0,0,0.5);pointer-events:none;';
+        rootEl.appendChild(iconWrapEl);
+        rootEl.appendChild(labelEl);
+
+        const marker = new AdvancedMarkerElement({
+          map,
+          position: pos,
+          content: rootEl,
+          title: `${label} · SIMULATED TRACKING`,
+          gmpClickable: true,
+          zIndex: selected ? 65 : kind === 'resource' ? 42 : 28,
+        });
+        marker.addEventListener('gmp-click', () => {
+          setSelectedAsset({ kind, id });
+        });
+        rec = { marker, rootEl, iconWrapEl, labelEl, lastStyleKey: '' };
+        markers.set(id, rec);
+      }
+
+      if (rec.lastStyleKey !== styleKey) {
+        rec.lastStyleKey = styleKey;
+        const size = selected ? 34 : kind === 'resource' ? 30 : zoomRef.current >= 13 ? 28 : 22;
+        rec.iconWrapEl.style.width = `${size}px`;
+        rec.iconWrapEl.style.height = `${size}px`;
+        rec.iconWrapEl.innerHTML = buildVehicleSvgMarkup(iconKind, color, size, selected, activePulse);
+        rec.labelEl.textContent = label;
+        rec.labelEl.style.top = `${size + 1}px`;
+        rec.labelEl.style.display = showBadge ? 'block' : 'none';
+        rec.marker.zIndex = selected ? 65 : kind === 'resource' ? 42 : 28;
+      }
+
+      return rec;
+    };
+
+    const frame = (now: number) => {
+      const dtSec = Math.min(0.1, Math.max(0.001, (now - lastTs) / 1000));
+      lastTs = now;
+
+      const curState = stateRef.current;
+      const curLayers = layersRef.current;
+      const curSel = selectedRef.current;
+      const curZoom = zoomRef.current;
+
+      engineRef.current.step(dtSec, curState, {
+        running: curState.running && !curState.emergencyStopped,
+        speedMultiplier: curState.config.speedMultiplier,
+        reducedMotion: prefersReducedMotion,
+      });
+
+      const aliveIds = new Set<string>();
+
+      // Update Bus markers imperatively
+      if (curLayers.buses) {
+        for (const bus of Object.values(curState.buses)) {
+          const anim = engineRef.current.getVehicleState(bus.id);
+          if (!anim) continue;
+          aliveIds.add(bus.id);
+          const occPct = bus.occupancy / Math.max(1, bus.capacity);
+          const color = occPct >= 0.9 ? '#EF4444' : occPct >= 0.7 ? '#F59E0B' : '#22C55E';
+          const selected = curSel?.kind === 'bus' && curSel.id === bus.id;
+          const showBadge = selected || curZoom >= 13;
+          const rec = ensureMarker(
+            bus.id,
+            'bus',
+            'bus',
+            color,
+            bus.label,
+            selected,
+            false,
+            anim.position,
+            showBadge
+          );
+          rec.marker.position = anim.position;
+          rec.iconWrapEl.style.transform = `rotate(${anim.headingDeg.toFixed(1)}deg)`;
+        }
+      }
+
+      // Update Emergency Resource markers imperatively
+      if (curLayers.ambulances) {
+        for (const res of Object.values(curState.resources)) {
+          const anim = engineRef.current.getVehicleState(res.id);
+          if (!anim) continue;
+          aliveIds.add(res.id);
+          const selected = curSel?.kind === 'resource' && curSel.id === res.id;
+          const activePulse = res.status === 'en_route';
+          const color =
+            res.status === 'unavailable'
+              ? '#475569'
+              : res.type === 'fire_unit'
+                ? '#EF4444'
+                : '#2563EB';
+          const iconKind: VehicleIconKind =
+            res.type === 'fire_unit' ? 'fire_unit' : res.type === 'rescue_unit' ? 'rescue_unit' : 'ambulance';
+          const rec = ensureMarker(
+            res.id,
+            'resource',
+            iconKind,
+            color,
+            res.callsign,
+            selected,
+            activePulse,
+            anim.position,
+            selected || curZoom >= 12 || activePulse
+          );
+          rec.marker.position = anim.position;
+          rec.iconWrapEl.style.transform = `rotate(${anim.headingDeg.toFixed(1)}deg)`;
+        }
+      }
+
+      // Clean up markers for removed/hidden vehicles
+      for (const [id, rec] of markers.entries()) {
+        if (!aliveIds.has(id)) {
+          rec.marker.map = null;
+          markers.delete(id);
+        }
+      }
+
+      // Smooth smart Follow Vehicle camera (with subtle look-ahead along heading)
+      const follow = followRef.current;
+      if (follow && !followPausedRef.current && now - lastCameraPanTs >= 120) {
+        const anim = engineRef.current.getVehicleState(follow.id);
+        if (anim && anim.position) {
+          lastCameraPanTs = now;
+          const rad = (anim.headingDeg * Math.PI) / 180;
+          const lookAheadDeg = anim.speedKmh > 5 ? 0.0007 : 0;
+          map.panTo({
+            lat: anim.position.lat + Math.cos(rad) * lookAheadDeg,
+            lng: anim.position.lng + Math.sin(rad) * lookAheadDeg,
+          });
+        }
+      }
+
+      // Update completed/remaining split polyline gently (~2 Hz) when a vehicle is selected
+      if (
+        (curSel?.kind === 'bus' || curSel?.kind === 'resource') &&
+        now - lastPolylineSplitTs >= 500
+      ) {
+        lastPolylineSplitTs = now;
+        drawLayeredRoutes.current();
+      }
+
+      // Throttled snapshot push (~4 Hz) to React UI for Tracking Drawer ETA / Speed / Timeline
+      if (now - lastSnapshotPushTs >= 250) {
+        lastSnapshotPushTs = now;
+        const snaps: Record<string, VehicleAnimationState> = {};
+        for (const s of engineRef.current.getAllStates()) {
+          snaps[s.vehicleId] = { ...s };
+        }
+        updateSnapshotsRef.current(snaps);
+      }
+
+      rafId = requestAnimationFrame(frame);
+    };
+
+    rafId = requestAnimationFrame(frame);
+    return () => {
+      cancelAnimationFrame(rafId);
+      for (const rec of markers.values()) {
+        rec.marker.map = null;
+      }
+      markers.clear();
+    };
+  }, [map, markerLib, setSelectedAsset]);
+
+  return null;
+}
+
 /**
  * Smooth camera controller that ONLY reacts to explicit operator actions
- * (flyToLocation / resetMapOverview / Follow Vehicle) and never fights pan/zoom.
+ * (flyToLocation / resetMapOverview / Fit Route / Follow Vehicle) and automatically
+ * pauses Follow when the operator manually drags the map.
  */
 function CameraController() {
   const map = useMap();
-  const { cameraTarget, followVehicle, state } = useCity();
+  const {
+    cameraTarget,
+    fitRouteRequest,
+    routePlans,
+    followVehicle,
+    setFollowPausedByUser,
+  } = useCity();
   const lastSeqRef = useRef<number>(0);
+  const lastFitSeqRef = useRef<number>(0);
+  const followRef = useRef(followVehicle);
+  followRef.current = followVehicle;
 
   useEffect(() => {
     if (!map || !cameraTarget || cameraTarget.seq === lastSeqRef.current) return;
@@ -361,16 +985,27 @@ function CameraController() {
     map.setZoom(cameraTarget.zoom);
   }, [map, cameraTarget]);
 
+  // Fit entire authoritative route cleanly in viewport
   useEffect(() => {
-    if (!map || !followVehicle) return;
-    const geo =
-      followVehicle.kind === 'bus'
-        ? state.buses[followVehicle.id]?.geo
-        : state.resources[followVehicle.id]?.geo;
-    if (geo) {
-      map.panTo(geo);
-    }
-  }, [map, followVehicle, state.buses, state.resources]);
+    if (!map || !fitRouteRequest || fitRouteRequest.seq === lastFitSeqRef.current) return;
+    lastFitSeqRef.current = fitRouteRequest.seq;
+    const plan = routePlans[fitRouteRequest.vehicleId];
+    if (!plan || plan.decodedPath.length < 2) return;
+    const bounds = new google.maps.LatLngBounds();
+    for (const p of plan.decodedPath) bounds.extend(p);
+    map.fitBounds(bounds, { top: 64, right: 64, bottom: 90, left: 64 });
+  }, [map, fitRouteRequest, routePlans]);
+
+  // Pause Follow Vehicle immediately when operator drags/pans manually
+  useEffect(() => {
+    if (!map) return;
+    const listener = map.addListener('dragstart', () => {
+      if (followRef.current) {
+        setFollowPausedByUser(true);
+      }
+    });
+    return () => google.maps.event.removeListener(listener);
+  }, [map, setFollowPausedByUser]);
 
   return null;
 }
@@ -388,29 +1023,9 @@ function LiveMapInner({ onMapError }: LiveMapInnerProps) {
     setReportIncidentMode,
     reportIncident,
     notify,
-    liveRoutesCache,
   } = useCity();
 
   const [zoom, setZoom] = useState(state.config.cityId === 'visakhapatnam' ? 12 : 13);
-  const [animProgress, setAnimProgress] = useState(0);
-
-  // Separate requestAnimationFrame loop for buttery-smooth vehicle interpolation
-  useEffect(() => {
-    if (!state.running || state.emergencyStopped) {
-      setAnimProgress(0);
-      return;
-    }
-    let rafId = 0;
-    const startedAt = performance.now();
-    const tickDurationMs = Math.max(180, Math.round(1100 / state.config.speedMultiplier));
-    const loop = (now: number) => {
-      const frac = Math.min(1, (now - startedAt) / tickDurationMs);
-      setAnimProgress(frac);
-      if (frac < 1) rafId = requestAnimationFrame(loop);
-    };
-    rafId = requestAnimationFrame(loop);
-    return () => cancelAnimationFrame(rafId);
-  }, [state.tick, state.running, state.emergencyStopped, state.config.speedMultiplier]);
 
   // Listen to zoom changes without resetting camera
   useEffect(() => {
@@ -453,65 +1068,11 @@ function LiveMapInner({ onMapError }: LiveMapInnerProps) {
     notify('success', `Incident placed at nearest hub: ${nearest.name}.`);
   };
 
-  // Smooth interpolated bus positions
-  const animatedBuses = useMemo(() => {
-    return Object.values(state.buses).map((bus) => {
-      const from = state.nodes[bus.currentNodeId]?.geo;
-      const to = state.nodes[bus.nextNodeId]?.geo;
-      if (!from || !to) {
-        return { bus, geo: bus.geo ?? state.config.centerGeo, headingDeg: bus.headingDeg ?? 0 };
-      }
-      const stepDelta = state.running && !state.emergencyStopped ? animProgress * 0.14 : 0;
-      const t = Math.min(1, bus.progressOnEdge + stepDelta);
-      const geo: GeoPoint = {
-        lat: from.lat + (to.lat - from.lat) * t,
-        lng: from.lng + (to.lng - from.lng) * t,
-      };
-      return { bus, geo, headingDeg: computeHeadingDeg(from, to) };
-    });
-  }, [state.buses, state.nodes, state.running, state.emergencyStopped, state.config.centerGeo, animProgress]);
-
-  // Smooth interpolated ambulance positions along live Routes polyline if cached
-  const animatedAmbulances = useMemo(() => {
-    return Object.values(state.resources).map((res) => {
-      if (res.status === 'en_route' && res.routeNodeSequence.length >= 2) {
-        const corrKey = res.assignedIncidentId
-          ? `CORR:${res.assignedIncidentId}:${res.routeNodeSequence.join('-')}`
-          : '';
-        const cached = corrKey ? liveRoutesCache[corrKey] : undefined;
-        const path =
-          cached?.path ??
-          res.routeNodeSequence
-            .map((nid) => state.nodes[nid]?.geo)
-            .filter((p): p is GeoPoint => Boolean(p));
-        if (path.length >= 2) {
-          const totalLen = computeRouteLengthMeters(path);
-          const baseProgress =
-            (res.routeIndex + res.progressOnEdge) / Math.max(1, res.routeNodeSequence.length - 1);
-          const interp = interpolateAlongPolyline(
-            path,
-            totalLen * Math.min(1, baseProgress + (state.running ? animProgress * 0.04 : 0))
-          );
-          return { res, geo: interp.point, headingDeg: interp.headingDeg };
-        }
-      }
-      return {
-        res,
-        geo: res.geo ?? state.nodes[res.currentNodeId]?.geo ?? state.config.centerGeo,
-        headingDeg: res.headingDeg ?? 0,
-      };
-    });
-  }, [state.resources, state.nodes, state.running, state.config.centerGeo, animProgress, liveRoutesCache]);
-
   const showNeighborhoodDetails = zoom >= 13;
   const showJunctionDetails = zoom >= 15;
 
-  // Fallback detector if tile layer fails immediately
-  useEffect(() => {
-    const handler = () => onMapError?.();
-    window.addEventListener('gmp-quota-exceeded', handler);
-    return () => window.removeEventListener('gmp-quota-exceeded', handler);
-  }, [onMapError]);
+  // Keep live Google Map active; only App.tsx handles the non-blocking quota warning banner
+  void onMapError;
 
   return (
     <GoogleMap
@@ -527,7 +1088,9 @@ function LiveMapInner({ onMapError }: LiveMapInnerProps) {
       onClick={handleMapClick}
     >
       <PlacesCoordinateResolver />
-      <ImperativeMapOverlays />
+      <RoadGeometryPrefetcher />
+      <RoadNetworkOverlays zoom={zoom} />
+      <VehicleAnimationLayer zoom={zoom} />
       <CameraController />
 
       {/* Hospitals */}
@@ -650,79 +1213,6 @@ function LiveMapInner({ onMapError }: LiveMapInnerProps) {
                 }`}
               >
                 {layers.passengerDemand ? `${stop.waitingPassengers}p` : 'BS'}
-              </div>
-            </AdvancedMarker>
-          );
-        })}
-
-      {/* Animated Simulated Buses */}
-      {layers.buses &&
-        animatedBuses.map(({ bus, geo, headingDeg }) => {
-          const occPct = bus.occupancy / Math.max(1, bus.capacity);
-          const color = occPct >= 0.9 ? '#EF4444' : occPct >= 0.7 ? '#F59E0B' : '#22C55E';
-          const selected = selectedAsset?.kind === 'bus' && selectedAsset.id === bus.id;
-          return (
-            <AdvancedMarker
-              key={bus.id}
-              position={geo}
-              title={`Bus ${bus.label} (${Math.round(occPct * 100)}% full · SIMULATED)`}
-              onClick={() => setSelectedAsset({ kind: 'bus', id: bus.id })}
-              zIndex={selected ? 55 : 25}
-            >
-              {showNeighborhoodDetails || selected ? (
-                <div
-                  className={`flex items-center gap-0.5 px-1.5 py-0.5 rounded border text-[9px] font-mono font-bold text-[#0B1018] shadow cursor-pointer ${
-                    selected ? 'ring-2 ring-white scale-110' : ''
-                  }`}
-                  style={{
-                    backgroundColor: color,
-                    borderColor: '#0B1018',
-                  }}
-                >
-                  <span
-                    className="inline-block text-[8px]"
-                    style={{ transform: `rotate(${Math.round(headingDeg)}deg)` }}
-                  >
-                    ▲
-                  </span>
-                  <span>{bus.label}</span>
-                </div>
-              ) : (
-                <div
-                  className="w-2.5 h-2.5 rounded-full border border-[#0B1018] shadow cursor-pointer"
-                  style={{ backgroundColor: color }}
-                />
-              )}
-            </AdvancedMarker>
-          );
-        })}
-
-      {/* Animated Simulated Ambulances */}
-      {layers.ambulances &&
-        animatedAmbulances.map(({ res, geo }) => {
-          const active = res.status === 'en_route' || res.status === 'on_scene';
-          const bg =
-            res.status === 'unavailable'
-              ? '#475569'
-              : active
-                ? '#3B82F6'
-                : '#0284C7';
-          const selected = selectedAsset?.kind === 'resource' && selectedAsset.id === res.id;
-          return (
-            <AdvancedMarker
-              key={res.id}
-              position={{ lat: geo.lat - 0.001, lng: geo.lng - 0.0012 }}
-              title={`${res.callsign} (${res.status} · SIMULATED)`}
-              onClick={() => setSelectedAsset({ kind: 'resource', id: res.id })}
-              zIndex={selected ? 60 : 38}
-            >
-              <div
-                className={`w-6 h-6 rounded-full border-2 flex items-center justify-center text-[8px] font-mono font-bold text-white shadow-md cursor-pointer ${
-                  selected ? 'border-white scale-125' : 'border-sky-200'
-                }`}
-                style={{ backgroundColor: bg }}
-              >
-                {res.callsign}
               </div>
             </AdvancedMarker>
           );

@@ -3,7 +3,6 @@ import {
   AlertTriangle,
   ArrowLeft,
   Check,
-  Compass,
   Crosshair,
   HelpCircle,
   MapPin,
@@ -13,6 +12,7 @@ import {
 import { useCity } from '../store/cityStore';
 import { getRiskColor, getRiskLabel } from '../engines/riskEngine';
 import { IntersectionDiagram } from './IntersectionDiagram';
+import { VehicleTrackingDrawer } from './VehicleTrackingDrawer';
 
 export function RightPanel() {
   const {
@@ -510,16 +510,17 @@ export function RightPanel() {
   }
 
   // --- VEHICLE / ASSET DETAIL VIEW ---
-  if (selectedAsset && selectedAsset.kind !== 'zone') {
-    const isFollowingBus =
-      selectedAsset.kind === 'bus' &&
-      followVehicle?.kind === 'bus' &&
-      followVehicle.id === selectedAsset.id;
-    const isFollowingRes =
-      selectedAsset.kind === 'resource' &&
-      followVehicle?.kind === 'resource' &&
-      followVehicle.id === selectedAsset.id;
+  if (selectedAsset && (selectedAsset.kind === 'bus' || selectedAsset.kind === 'resource')) {
+    return (
+      <VehicleTrackingDrawer
+        kind={selectedAsset.kind}
+        vehicleId={selectedAsset.id}
+        onClose={clearSelection}
+      />
+    );
+  }
 
+  if (selectedAsset && selectedAsset.kind !== 'zone') {
     return (
       <aside className="w-full xl:w-[368px] shrink-0 bg-[#111925] border-l border-[#263344] flex flex-col overflow-hidden">
         <div className="px-3.5 py-3 border-b border-[#263344] flex items-center justify-between bg-[#0B1018]/40">
@@ -563,149 +564,6 @@ export function RightPanel() {
                   className="w-full py-2 text-xs font-medium rounded border border-[#38BDF8]/50 bg-[#38BDF8]/10 text-[#38BDF8] hover:bg-[#38BDF8]/20 cursor-pointer"
                 >
                   Request Protected Pedestrian Crossing
-                </button>
-              </div>
-            );
-          })()}
-
-          {selectedAsset.kind === 'bus' && state.buses[selectedAsset.id] && (() => {
-            const bus = state.buses[selectedAsset.id];
-            const route = state.routes[bus.routeId];
-            const pct = Math.round((bus.occupancy / Math.max(1, bus.capacity)) * 100);
-            return (
-              <div className="space-y-3">
-                <div className="flex items-start justify-between gap-2">
-                  <div>
-                    <h3 className="text-sm font-semibold text-[#F1F5F9]">Bus {bus.label}</h3>
-                    <p className="text-[11px] text-[#94A3B8]">
-                      Route {route?.code} · {route?.name} · SIMULATED
-                    </p>
-                  </div>
-                  <button
-                    type="button"
-                    onClick={() =>
-                      setFollowVehicle(isFollowingBus ? null : { kind: 'bus', id: bus.id })
-                    }
-                    className={`flex items-center gap-1 px-2 py-1 text-[10px] font-semibold rounded border cursor-pointer ${
-                      isFollowingBus
-                        ? 'bg-[#38BDF8] text-[#0B1018] border-[#38BDF8]'
-                        : 'bg-[#182332] text-[#F1F5F9] border-[#263344] hover:bg-[#1e2d40]'
-                    }`}
-                  >
-                    <Compass className="w-3 h-3" />
-                    <span>{isFollowingBus ? 'Following' : 'Follow'}</span>
-                  </button>
-                </div>
-                <div className="p-3 rounded border border-[#263344] bg-[#182332]/70 space-y-2">
-                  <div className="flex justify-between text-xs">
-                    <span className="text-[#94A3B8]">Occupancy</span>
-                    <span className="font-mono tabular-nums text-[#F1F5F9]">
-                      {bus.occupancy} / {bus.capacity} ({pct}%)
-                    </span>
-                  </div>
-                  <div className="h-2 bg-[#0B1018] rounded overflow-hidden">
-                    <div
-                      className="h-full transition-all"
-                      style={{
-                        width: `${pct}%`,
-                        backgroundColor: pct >= 90 ? '#EF4444' : pct >= 70 ? '#F59E0B' : '#22C55E',
-                      }}
-                    />
-                  </div>
-                  <div className="grid grid-cols-2 gap-2 pt-1 text-[11px]">
-                    <div>
-                      <span className="text-[#94A3B8] block text-[10px]">Speed</span>
-                      <span className="font-mono text-[#F1F5F9]">
-                        {Math.round(bus.speedKmh ?? 22)} km/h
-                      </span>
-                    </div>
-                    <div>
-                      <span className="text-[#94A3B8] block text-[10px]">Heading</span>
-                      <span className="font-mono text-[#F1F5F9]">
-                        {Math.round(bus.headingDeg ?? 0)}°
-                      </span>
-                    </div>
-                    <div>
-                      <span className="text-[#94A3B8] block text-[10px]">Next Hub</span>
-                      <span className="text-[#F1F5F9] truncate block">
-                        {state.intersections[bus.nextNodeId]?.name.replace(' Junction', '') ??
-                          bus.nextNodeId}
-                      </span>
-                    </div>
-                    <div>
-                      <span className="text-[#94A3B8] block text-[10px]">Distance</span>
-                      <span className="font-mono text-[#F1F5F9]">{bus.distanceTraveledKm} km</span>
-                    </div>
-                  </div>
-                </div>
-              </div>
-            );
-          })()}
-
-          {selectedAsset.kind === 'resource' && state.resources[selectedAsset.id] && (() => {
-            const res = state.resources[selectedAsset.id];
-            return (
-              <div className="space-y-3">
-                <div className="flex items-start justify-between gap-2">
-                  <div>
-                    <h3 className="text-sm font-semibold text-[#F1F5F9]">
-                      {res.callsign} ({res.id})
-                    </h3>
-                    <p className="text-[11px] text-[#94A3B8] capitalize">
-                      {res.type} · SIMULATED
-                    </p>
-                  </div>
-                  <button
-                    type="button"
-                    onClick={() =>
-                      setFollowVehicle(isFollowingRes ? null : { kind: 'resource', id: res.id })
-                    }
-                    className={`flex items-center gap-1 px-2 py-1 text-[10px] font-semibold rounded border cursor-pointer ${
-                      isFollowingRes
-                        ? 'bg-[#3B82F6] text-white border-[#3B82F6]'
-                        : 'bg-[#182332] text-[#F1F5F9] border-[#263344] hover:bg-[#1e2d40]'
-                    }`}
-                  >
-                    <Compass className="w-3 h-3" />
-                    <span>{isFollowingRes ? 'Following' : 'Follow'}</span>
-                  </button>
-                </div>
-                <div className="p-3 rounded border border-[#263344] bg-[#182332]/70 space-y-1.5 text-[11px]">
-                  <div className="flex justify-between">
-                    <span className="text-[#94A3B8]">Status</span>
-                    <span className="text-[#F1F5F9] font-medium capitalize">
-                      {res.status.replace('_', ' ')}
-                    </span>
-                  </div>
-                  <div className="flex justify-between">
-                    <span className="text-[#94A3B8]">Capacity</span>
-                    <span className="font-mono text-[#F1F5F9]">{res.capacity} patients</span>
-                  </div>
-                  <div className="flex justify-between">
-                    <span className="text-[#94A3B8]">Speed / Heading</span>
-                    <span className="font-mono text-[#F1F5F9]">
-                      {Math.round(res.speedKmh ?? 0)} km/h · {Math.round(res.headingDeg ?? 0)}°
-                    </span>
-                  </div>
-                  <div className="flex justify-between">
-                    <span className="text-[#94A3B8]">Assignment</span>
-                    <span className="font-mono text-[#38BDF8]">
-                      {res.assignedIncidentId ?? 'Standby'}
-                    </span>
-                  </div>
-                  {res.etaMin !== undefined && (
-                    <div className="flex justify-between">
-                      <span className="text-[#94A3B8]">ETA</span>
-                      <span className="font-mono text-[#22C55E]">{res.etaMin} min</span>
-                    </div>
-                  )}
-                </div>
-                <button
-                  type="button"
-                  onClick={() => toggleResourceAvailability(res.id)}
-                  className="w-full py-2 text-xs font-medium rounded border border-[#263344] bg-[#182332] text-[#F1F5F9] hover:bg-[#1e2d40] cursor-pointer"
-                >
-                  {res.available ? 'Mark Unavailable (Maintenance)' : 'Restore to Available'}
                 </button>
               </div>
             );
